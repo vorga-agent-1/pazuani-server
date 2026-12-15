@@ -17,6 +17,16 @@ import watchdog_runner as watchdog_runner
 
 
 class WatchServiceTests(unittest.TestCase):
+    def test_database_statement_changes_trigger_reload(self):
+        statement_file = watchdog_runner.SERVER_DIR / "account_service" / "statements.sql"
+        self.assertIn(statement_file, watchdog_runner.source_snapshot())
+        reloader = watchdog_runner.ServiceReloader(Path("launcher.py"), 53184, io.StringIO())
+        event = mock.Mock(is_directory=False, event_type="modified",
+                          src_path=str(statement_file), dest_path="")
+        with mock.patch.object(reloader, "_native_event") as reload_event:
+            reloader.on_any_event(event)
+        reload_event.assert_called_once_with(event)
+
     def test_existing_named_mutex_rejects_second_watcher(self):
         kernel = mock.Mock()
         kernel.CreateMutexW.return_value = 123

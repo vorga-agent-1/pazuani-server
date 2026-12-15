@@ -11,42 +11,14 @@ FIELDS = (
 
 
 def initialize(db):
-    with database.connect(db) as connection:
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS local_evolution_items ("
-            "user_id TEXT NOT NULL REFERENCES original_test_saves(user_id) ON DELETE CASCADE, "
-            "evo_item_id INTEGER NOT NULL CHECK(typeof(evo_item_id) = 'integer' "
-            "AND evo_item_id BETWEEN 0 AND 2147483647), "
-            "evo_item_num INTEGER NOT NULL CHECK(typeof(evo_item_num) = 'integer' "
-            "AND evo_item_num BETWEEN 0 AND 2147483647), "
-            "entry_date INTEGER NOT NULL CHECK(typeof(entry_date) = 'integer' "
-            "AND entry_date BETWEEN -2147483648 AND 2147483647), "
-            "ctgry_id INTEGER NOT NULL CHECK(typeof(ctgry_id) = 'integer' "
-            "AND ctgry_id BETWEEN -2147483648 AND 2147483647), "
-            "icon_id INTEGER NOT NULL CHECK(typeof(icon_id) = 'integer' "
-            "AND icon_id BETWEEN -2147483648 AND 2147483647), "
-            "price INTEGER NOT NULL CHECK(typeof(price) = 'integer' AND price BETWEEN 0 AND 2147483647), "
-            "anitama INTEGER NOT NULL CHECK(typeof(anitama) = 'integer' AND anitama BETWEEN 0 AND 2147483647), "
-            "evolveitem_name TEXT NOT NULL CHECK(typeof(evolveitem_name) = 'text'), "
-            "evolveitem_message TEXT NOT NULL CHECK(typeof(evolveitem_message) = 'text'), "
-            "got_flag INTEGER NOT NULL CHECK(typeof(got_flag) = 'integer' AND got_flag IN (0, 1)), "
-            "PRIMARY KEY(user_id, evo_item_id))"
-        )
-        connection.commit()
+    database.initialize_evolution_inventory(db)
 
 
 def stock(db, user_id):
-    with database.connect(db) as connection:
-        if connection.execute(
-                "SELECT 1 FROM original_test_saves WHERE user_id = ?", (user_id,)
-        ).fetchone() is None:
+    with database.inventory_transaction(db) as transaction:
+        if not transaction.save_exists(user_id):
             return None
-        rows = connection.execute(
-            "SELECT evo_item_id, evo_item_num, entry_date, ctgry_id, icon_id, price, "
-            "anitama, evolveitem_name, evolveitem_message, got_flag "
-            "FROM local_evolution_items WHERE user_id = ? ORDER BY evo_item_id",
-            (user_id,),
-        ).fetchall()
+        rows = transaction.evolution_items(user_id)
     result = []
     for row in rows:
         item = dict(zip(FIELDS, row))
@@ -59,37 +31,20 @@ def sell(db, user_id, item_id, num):
     if (type(item_id) is not int or not 0 <= item_id <= MAX_INT
             or type(num) is not int or not 1 <= num <= MAX_INT):
         raise ValueError("invalid evolution item sale")
-    with database.connect(db) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if connection.execute(
-                "SELECT 1 FROM original_test_saves WHERE user_id = ?", (user_id,)
-        ).fetchone() is None:
+    with database.inventory_transaction(db, write=True) as transaction:
+        if not transaction.save_exists(user_id):
             return None
-        item = connection.execute(
-            "SELECT evo_item_num, price, anitama FROM local_evolution_items "
-            "WHERE user_id = ? AND evo_item_id = ?", (user_id, item_id),
-        ).fetchone()
+        item = transaction.evolution_item_sale_data(user_id, item_id)
         if item is None or item[0] < num:
             raise LookupError("insufficient evolution items")
-        connection.execute(
-            "INSERT OR IGNORE INTO local_wallets (user_id, money, anitama) VALUES (?, 0, 0)",
-            (user_id,),
-        )
-        wallet = connection.execute(
-            "SELECT money, anitama FROM local_wallets WHERE user_id = ?", (user_id,),
-        ).fetchone()
+        transaction.ensure_wallet(user_id)
+        wallet = transaction.wallet_balance(user_id)
         sell_money, sell_anitama = item[1] * num, item[2] * num
         new_money, new_anitama = wallet[0] + sell_money, wallet[1] + sell_anitama
         if new_money > MAX_INT or new_anitama > MAX_INT:
             raise OverflowError("item wallet limit exceeded")
-        connection.execute(
-            "UPDATE local_evolution_items SET evo_item_num = evo_item_num - ? "
-            "WHERE user_id = ? AND evo_item_id = ?", (num, user_id, item_id),
-        )
-        connection.execute(
-            "UPDATE local_wallets SET money = ?, anitama = ? WHERE user_id = ?",
-            (new_money, new_anitama, user_id),
-        )
-        connection.commit()
+        transaction.deduct_evolution_items(user_id, item_id, num)
+        transaction.update_wallet_balance(user_id, new_money, new_anitama)
+        transaction.commit()
         return {"sell_money": sell_money, "new_money": new_money,
                 "sell_anitama": sell_anitama, "new_anitama": new_anitama}

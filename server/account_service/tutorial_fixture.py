@@ -156,7 +156,7 @@ def build_tutorial_battle(character_id):
             )},
             "boss_get_info": {"get_flag": False, "lv": 1, "boss_gacha_free": False},
             "atk_rate": 1.0,
-            "return_key": "synthetic-local-test",
+            "return_key": "tutorial",
             "puzzle_mission": [],
             "medal_boost_rate": 1.0,
         },

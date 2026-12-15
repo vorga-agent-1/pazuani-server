@@ -13,17 +13,7 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z", re.ASCII)
 
 
 def initialize_db(db):
-    with database.connect(db) as connection:
-        connection.executescript(
-            "CREATE TABLE IF NOT EXISTS local_identities ("
-            "user_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (user_id <= 2147483647), "
-            "token_hash BLOB NOT NULL UNIQUE, "
-            "device_hash BLOB NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS local_sessions ("
-            "user_id INTEGER PRIMARY KEY REFERENCES local_identities(user_id), "
-            "session_hash BLOB NOT NULL UNIQUE);"
-        )
-        connection.commit()
+    database.initialize_device_identities(db)
 
 
 def device_hash(device_id):
@@ -37,62 +27,47 @@ def device_hash(device_id):
 
 def create(db, digest):
     token = secrets.token_urlsafe(32)
-    with database.connect(db) as connection:
-        cursor = connection.execute(
-            "INSERT INTO local_identities (token_hash, device_hash) VALUES (?, ?)",
-            (hashlib.sha256(token.encode("ascii")).digest(), digest),
-        )
-        connection.commit()
-    return {"user_id": str(cursor.lastrowid), "local_token": token}
+    user_id = database.create_device_identity(
+        db, hashlib.sha256(token.encode("ascii")).digest(), digest,
+    )
+    return {"user_id": str(user_id), "local_token": token}
 
 
-def valid_identity(connection, user_id, digest, token):
+def valid_identity(transaction, user_id, digest, token):
     if (not isinstance(user_id, str) or not USER_ID.fullmatch(user_id)
             or int(user_id) > 2147483647
             or not isinstance(token, str) or not TOKEN.fullmatch(token)):
         return False
-    row = connection.execute(
-        "SELECT device_hash FROM local_identities WHERE user_id = ? AND token_hash = ?",
-        (user_id, hashlib.sha256(token.encode("ascii")).digest()),
-    ).fetchone()
-    return row is not None and hmac.compare_digest(row[0], digest)
+    stored_hash = transaction.device_hash(user_id, hashlib.sha256(token.encode("ascii")).digest())
+    return stored_hash is not None and hmac.compare_digest(stored_hash, digest)
 
 
 def verify(db, user_id, digest, token):
-    with database.connect(db) as connection:
-        return valid_identity(connection, user_id, digest, token)
+    with database.device_identity_transaction(db) as transaction:
+        return valid_identity(transaction, user_id, digest, token)
 
 
 def create_session(db, user_id, digest, token):
-    with database.connect(db) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if not valid_identity(connection, user_id, digest, token):
+    with database.device_identity_transaction(db, write=True) as transaction:
+        if not valid_identity(transaction, user_id, digest, token):
             return None
         session_id = secrets.token_urlsafe(32)
-        connection.execute(
-            "INSERT INTO local_sessions (user_id, session_hash) VALUES (?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET session_hash = excluded.session_hash",
-            (user_id, hashlib.sha256(session_id.encode("ascii")).digest()),
-        )
-        connection.commit()
+        transaction.save_session(user_id, hashlib.sha256(session_id.encode("ascii")).digest())
+        transaction.commit()
         return session_id
 
 
 def verify_session(db, user_id, digest, token, session_id, revoke=False):
     if not isinstance(session_id, str) or not TOKEN.fullmatch(session_id):
         return False
-    with database.connect(db) as connection:
-        if revoke:
-            connection.execute("BEGIN IMMEDIATE")
-        if not valid_identity(connection, user_id, digest, token):
+    with database.device_identity_transaction(db, write=revoke) as transaction:
+        if not valid_identity(transaction, user_id, digest, token):
             return False
         session_hash = hashlib.sha256(session_id.encode("ascii")).digest()
-        row = connection.execute(
-            "SELECT session_hash FROM local_sessions WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        if row is None or not hmac.compare_digest(row[0], session_hash):
+        stored_hash = transaction.session_hash(user_id)
+        if stored_hash is None or not hmac.compare_digest(stored_hash, session_hash):
             return False
         if revoke:
-            connection.execute("DELETE FROM local_sessions WHERE user_id = ?", (user_id,))
-            connection.commit()
+            transaction.revoke_session(user_id)
+            transaction.commit()
         return True

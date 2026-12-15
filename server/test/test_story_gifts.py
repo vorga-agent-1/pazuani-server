@@ -4,12 +4,13 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from unittest import mock
 
+import database
 import evolution_inventory
-import save_storage
 import story_gifts
 import wallet
+from . import fixtures
 
 
 GIFT = {
@@ -25,12 +26,11 @@ class StoryGiftsTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.db = os.path.join(self.directory.name, "game.sqlite")
-        save_storage.initialize(self.db)
+        database.initialize_saves(self.db)
         wallet.initialize(self.db)
         evolution_inventory.initialize(self.db)
         story_gifts.initialize(self.db)
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.executemany("INSERT INTO original_test_saves VALUES (?, 1)", [("a",), ("b",)])
+        fixtures.create_saves(self.db, [("a", 1), ("b", 1)])
         self.catalog = {(1, 1, 42): GIFT}
 
     def test_claim_and_retry_share_inventory_and_isolate_players(self):
@@ -52,24 +52,17 @@ class StoryGiftsTest(unittest.TestCase):
             results = list(executor.map(
                 lambda _: story_gifts.claim(self.db, "a", 1, 1, 42, self.catalog), range(2)))
         self.assertTrue(all(result["advPartPresent"]["evolveitem_numNow"] == 2 for result in results))
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "INSERT INTO local_evolution_items VALUES "
-                "('b', 7, 2147483647, 1, 4, 8, 5, 2, 'Local item', '', 1)"
-            )
+        fixtures.insert_evolution_item(self.db, "b", 7, 2147483647, 1, (4, 8, 5, 2, "Local item", ""))
         with self.assertRaises(OverflowError):
             story_gifts.claim(self.db, "b", 1, 1, 42, self.catalog)
         self.assertFalse(story_gifts.list_gifts(self.db, "b", 1, 1, self.catalog)
                          ["advPartPresentList"][0]["isReceived"])
 
     def test_claim_insert_failure_rolls_back_inventory(self):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TRIGGER reject_claim BEFORE INSERT ON local_story_gift_claims "
-                "BEGIN SELECT RAISE(ABORT, 'rejected'); END"
-            )
-        with self.assertRaises(sqlite3.IntegrityError):
-            story_gifts.claim(self.db, "a", 1, 1, 42, self.catalog)
+        with mock.patch.object(database.InventoryTransaction, "record_story_gift_claim",
+                               side_effect=sqlite3.IntegrityError("rejected")):
+            with self.assertRaises(sqlite3.IntegrityError):
+                story_gifts.claim(self.db, "a", 1, 1, 42, self.catalog)
         self.assertEqual(evolution_inventory.stock(self.db, "a"), {"item_array": []})
         self.assertFalse(story_gifts.list_gifts(self.db, "a", 1, 1, self.catalog)
                          ["advPartPresentList"][0]["isReceived"])

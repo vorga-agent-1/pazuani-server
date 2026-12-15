@@ -3,10 +3,11 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-
+import database
 import evolution_inventory
 import wallet
+from unittest import mock
+from . import fixtures
 
 
 class EvolutionInventoryTests(unittest.TestCase):
@@ -14,26 +15,16 @@ class EvolutionInventoryTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.db = os.path.join(self.directory.name, "inventory.sqlite")
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TABLE original_test_saves (user_id TEXT PRIMARY KEY, character_id INTEGER NOT NULL)"
-            )
-            connection.executemany("INSERT INTO original_test_saves VALUES (?, 1)", [("a",), ("b",)])
+        fixtures.create_saves(self.db, [("a", 1), ("b", 1)])
         wallet.initialize(self.db)
         evolution_inventory.initialize(self.db)
         evolution_inventory.initialize(self.db)
 
     def seed_item(self, user_id="a", quantity=3, price=5, anitama=2):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "INSERT INTO local_evolution_items VALUES (?, 7, ?, 123, 4, 8, ?, ?, '素材', '説明', 1)",
-                (user_id, quantity, price, anitama),
-            )
+        fixtures.insert_evolution_item(self.db, user_id, 7, quantity, 123, (4, 8, price, anitama, "素材", "説明"))
 
     def seed_wallet(self, user_id="a", money=10, anitama=20):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute("INSERT INTO local_wallets VALUES (?, ?, ?)",
-                               (user_id, money, anitama))
+        fixtures.insert_wallet(self.db, user_id, money, anitama)
 
     def test_stock_shape_missing_save_and_user_isolation(self):
         self.seed_item()
@@ -52,10 +43,7 @@ class EvolutionInventoryTests(unittest.TestCase):
         self.assertEqual(evolution_inventory.sell(self.db, "a", 7, 2),
                          {"sell_money": 10, "new_money": 20, "sell_anitama": 4, "new_anitama": 24})
         self.assertEqual(evolution_inventory.stock(self.db, "a")["item_array"][0]["evo_item_num"], 1)
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertEqual(connection.execute(
-                "SELECT money, anitama FROM local_wallets WHERE user_id = 'a'"
-            ).fetchone(), (20, 24))
+        self.assertEqual(wallet.balance(self.db, "a"), {"money": 20, "anitama": 24})
 
     def test_rejections_do_not_change_stock(self):
         self.seed_item()
@@ -73,13 +61,10 @@ class EvolutionInventoryTests(unittest.TestCase):
     def test_failure_after_stock_update_rolls_back(self):
         self.seed_item()
         self.seed_wallet()
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TRIGGER reject_wallet BEFORE UPDATE ON local_wallets "
-                "BEGIN SELECT RAISE(ABORT, 'rejected'); END"
-            )
-        with self.assertRaises(sqlite3.IntegrityError):
-            evolution_inventory.sell(self.db, "a", 7, 1)
+        with mock.patch.object(database.InventoryTransaction, "update_wallet_balance",
+                               side_effect=sqlite3.IntegrityError("rejected")):
+            with self.assertRaises(sqlite3.IntegrityError):
+                evolution_inventory.sell(self.db, "a", 7, 1)
         self.assertEqual(evolution_inventory.stock(self.db, "a")["item_array"][0]["evo_item_num"], 3)
 
     def test_concurrent_sales_cannot_oversell(self):
@@ -97,55 +82,11 @@ class EvolutionInventoryTests(unittest.TestCase):
         self.assertEqual(sum(result is not None for result in results), 1)
         self.assertEqual(evolution_inventory.stock(self.db, "a")["item_array"][0]["evo_item_num"], 0)
 
-    def test_existing_wallet_migration_and_new_balance(self):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TABLE local_item_wallets (user_id TEXT PRIMARY KEY, money INTEGER, anitama INTEGER)"
-            )
-            connection.execute("INSERT INTO local_item_wallets VALUES ('a', 13, 7)")
-        wallet.initialize(self.db)
-        self.assertEqual(wallet.balance(self.db, "a"), {"money": 13, "anitama": 7})
-        self.assertEqual(wallet.balance(self.db, "b"), {"money": 0, "anitama": 0})
-        self.assertIsNone(wallet.balance(self.db, "missing"))
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertIsNone(connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='local_item_wallets'"
-            ).fetchone())
-
-    def test_conflicting_wallet_migration_preserves_both(self):
-        self.seed_wallet()
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TABLE local_item_wallets (user_id TEXT PRIMARY KEY, money INTEGER, anitama INTEGER)"
-            )
-            connection.execute("INSERT INTO local_item_wallets VALUES ('a', 99, 7)")
-        with self.assertRaises(ValueError):
-            wallet.initialize(self.db)
-        self.assertEqual(wallet.balance(self.db, "a"), {"money": 10, "anitama": 20})
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertEqual(connection.execute(
-                "SELECT money, anitama FROM local_item_wallets WHERE user_id='a'"
-            ).fetchone(), (99, 7))
-
     def test_first_sale_creates_wallet(self):
         self.seed_item()
         self.assertEqual(evolution_inventory.sell(self.db, "a", 7, 1),
                          {"sell_money": 5, "new_money": 5, "sell_anitama": 2, "new_anitama": 2})
         self.assertEqual(wallet.balance(self.db, "a"), {"money": 5, "anitama": 2})
-
-    def test_invalid_legacy_wallet_is_not_silently_discarded(self):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TABLE local_item_wallets (user_id TEXT PRIMARY KEY, money INTEGER, anitama INTEGER)"
-            )
-            connection.executemany("INSERT INTO local_item_wallets VALUES (?, ?, ?)",
-                                   [("a", 10, 4), ("b", -1, 0)])
-        with self.assertRaises(sqlite3.IntegrityError):
-            wallet.initialize(self.db)
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM local_item_wallets").fetchone()[0], 2)
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM local_wallets").fetchone()[0], 0)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ POLL_SECONDS = 0.5
 STABLE_SECONDS = 2.0
 SERVER_DIR = Path(__file__).resolve().parent
 WATCH_DIRS = (SERVER_DIR / "account_service", SERVER_DIR / "news")
-WATCH_FILES = (SERVER_DIR / "main.py",)
+WATCH_FILES = (SERVER_DIR / "main.py", SERVER_DIR / "account_service" / "statements.sql")
 
 
 def source_snapshot():

@@ -3,10 +3,12 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from unittest import mock
 
 import character_inventory as inventory
+import database
 import character_collection
+from . import fixtures
 
 
 class CharacterInventoryTests(unittest.TestCase):
@@ -14,11 +16,7 @@ class CharacterInventoryTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.db = os.path.join(self.directory.name, "characters.sqlite")
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TABLE original_test_saves (user_id TEXT PRIMARY KEY, character_id INTEGER NOT NULL)"
-            )
-            connection.executemany("INSERT INTO original_test_saves VALUES (?, 1)", [("a",), ("b",)])
+        fixtures.create_saves(self.db, [("a", 1), ("b", 1)])
         inventory.initialize(self.db)
         inventory.initialize(self.db)
 
@@ -113,23 +111,23 @@ class CharacterInventoryTests(unittest.TestCase):
         starter = self.character(1, 0)
         with ThreadPoolExecutor(max_workers=4) as executor:
             results = list(executor.map(
-                lambda _: inventory.bootstrap_test_character(self.db, "a", starter), range(8)))
+                lambda _: inventory.initialize_starter_inventory(self.db, "a", starter), range(8)))
         self.assertEqual(results, [True] * 8)
         self.assertEqual(inventory.count(self.db, "a"), {"num": 1})
         self.assertEqual(inventory.equip_data(self.db, "a")["equipData"]["tbl_list"][0]["charaList"],
                          [starter] + [{"char_id": -1}] * 4)
         inventory.grant(self.db, "a", self.character(7, 1))
         inventory.save_formation(self.db, "a", 0, [self.table(0, {"id": 7, "sn": 1})])
-        self.assertTrue(inventory.bootstrap_test_character(self.db, "a", starter))
+        self.assertTrue(inventory.initialize_starter_inventory(self.db, "a", starter))
         self.assertEqual(inventory.count(self.db, "a"), {"num": 2})
         self.assertEqual(inventory.equip_data(self.db, "a")["equipData"]["tbl_list"][0]["charaList"],
                          [self.character(7, 1)])
-        self.assertIsNone(inventory.bootstrap_test_character(self.db, "missing", starter))
+        self.assertIsNone(inventory.initialize_starter_inventory(self.db, "missing", starter))
         with self.assertRaises(ValueError):
-            inventory.bootstrap_test_character(self.db, "b", self.character(2, 0))
+            inventory.initialize_starter_inventory(self.db, "b", self.character(2, 0))
         inventory.grant(self.db, "b", self.character(9, 1))
         with self.assertRaises(LookupError):
-            inventory.bootstrap_test_character(self.db, "b", starter)
+            inventory.initialize_starter_inventory(self.db, "b", starter)
         self.assertEqual(inventory.count(self.db, "b"), {"num": 1})
 
     def test_formation_round_trip_and_partial_update(self):
@@ -192,13 +190,16 @@ class CharacterInventoryTests(unittest.TestCase):
         one = {"id": 7, "sn": 1}
         inventory.save_formation(self.db, "a", 0, [self.table(0, one), self.table(1, one)])
         before = inventory.equip_data(self.db, "a")
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TRIGGER reject_second BEFORE INSERT ON local_character_formation_slots "
-                "WHEN NEW.tbl_id = 1 BEGIN SELECT RAISE(ABORT, 'rejected'); END"
-            )
-        with self.assertRaises(sqlite3.IntegrityError):
-            inventory.save_formation(self.db, "a", 0, [self.table(0, None), self.table(1, None)])
+        replace = database.CharacterInventoryTransaction.replace_formation
+
+        def fail_second(transaction, user_id, table_id, slots):
+            if table_id == 1:
+                raise sqlite3.IntegrityError("rejected")
+            return replace(transaction, user_id, table_id, slots)
+
+        with mock.patch.object(database.CharacterInventoryTransaction, "replace_formation", fail_second):
+            with self.assertRaises(sqlite3.IntegrityError):
+                inventory.save_formation(self.db, "a", 0, [self.table(0, None), self.table(1, None)])
         self.assertEqual(inventory.equip_data(self.db, "a"), before)
 
     def test_concurrent_duplicate_grant_has_one_winner(self):

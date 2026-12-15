@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 import character_inventory
-import save_storage
+import database
 import wire_protocol
 import tutorial_fixture
 
@@ -77,7 +77,7 @@ CHARACTER_LIST_PATH = "/~app03/v63000/request_chara_name_model_id_list.php"
 TEST_SESSION = {"user_id": "1", "session_id": "pazuani-local-session-1"}
 # 进度枚举及标题分支来自客户端；状态转换为测试规则。
 TUTORIAL_START = 0
-TUTORIAL_CLEAR = save_storage.TUTORIAL_CLEAR
+TUTORIAL_CLEAR = database.TUTORIAL_CLEAR
 TITLE_FIRST_PLAY = 0
 TITLE_OPEN_HOME = 1
 TITLE_RESUME_TUTORIAL = 2
@@ -185,7 +185,7 @@ def load_character_catalog(path):
     return result
 
 
-def character_list(payload, catalog, allow_test_defaults=False):
+def character_list(payload, catalog, allow_sample_defaults=False):
     value = payload.get("chara_id_list")
     if not isinstance(value, str):
         raise ValueError("invalid character identifiers")
@@ -197,12 +197,12 @@ def character_list(payload, catalog, allow_test_defaults=False):
             or any(type(item) is not int or not -(2 ** 31) <= item < 2 ** 31
                    for item in identifiers)):
         raise ValueError("invalid character identifiers")
-    if catalog is None and not allow_test_defaults:
+    if catalog is None and not allow_sample_defaults:
         return None
     catalog = catalog if catalog is not None else {}
     missing = any(item not in catalog for item in identifiers)
     if missing:
-        if not allow_test_defaults:
+        if not allow_sample_defaults:
             raise LookupError("character data unavailable")
         logging.warning("Character data missing; using synthetic test defaults")
     default = {"name": "1", "model_id": 1, "rarity": 1}
@@ -225,31 +225,31 @@ def version_response(config):
     return response(config, {"app_version": config[2]})
 
 
-def test_tutorial_battle(db, payload):
+def tutorial_battle(db, payload):
     user_id = payload.get("user_id")
     if (not all(isinstance(payload.get(name), str) and payload[name]
                 for name in ("session_id", "user_id", "device_id"))
             or len(user_id.encode("utf-8")) > 256 or type(payload.get("cam_mode")) is not bool):
         raise ValueError("invalid tutorial battle request")
-    character_id = save_storage.tutorial_character(db, user_id)
+    character_id = database.tutorial_character(db, user_id)
     return tutorial_fixture.build_tutorial_battle(character_id) if character_id is not None else None
 
 
-def test_tutorial_character(db, payload):
+def tutorial_character(db, payload):
     user_id = payload.get("user_id")
     if (not all(isinstance(payload.get(name), str) and payload[name]
                 for name in ("session_id", "user_id", "device_id"))
             or len(user_id.encode("utf-8")) > 256):
         raise ValueError("invalid tutorial home request")
-    return save_storage.tutorial_character(db, user_id)
+    return database.tutorial_character(db, user_id)
 
 
-def test_supported_character(db, payload):
-    return save_storage.supported_character(db, test_user_id(payload))
+def supported_character(db, payload):
+    return database.supported_character(db, parse_user_id(payload))
 
 
-def bootstrap_test_inventory(db, user_id, character_id, catalog, allow_defaults):
-    if character_inventory.test_bootstrapped(db, user_id):
+def prepare_starter_inventory(db, user_id, character_id, catalog, allow_defaults):
+    if character_inventory.starter_inventory_initialized(db, user_id):
         return True
     if not 0 <= character_id <= character_inventory.MAX_INT:
         raise character_inventory.InventoryConflict("unsupported test character")
@@ -261,10 +261,10 @@ def bootstrap_test_inventory(db, user_id, character_id, catalog, allow_defaults)
     starter.update({"serial_no": 0, "exp": 0})
     starter["param"]["model_id"] = characters["modelIdList"][0]
     starter["param"]["em_name"] = characters["nameList"][0]
-    return character_inventory.bootstrap_test_character(db, user_id, starter)
+    return character_inventory.initialize_starter_inventory(db, user_id, starter)
 
 
-def test_user_id(payload):
+def parse_user_id(payload):
     user_id = payload.get("user_id")
     if (not all(isinstance(payload.get(name), str) and payload[name]
                 for name in ("session_id", "user_id", "device_id"))
@@ -273,9 +273,9 @@ def test_user_id(payload):
     return user_id
 
 
-def test_saved_items(db, payload):
-    user_id = test_user_id(payload)
-    rows = save_storage.items(db, user_id)
+def saved_items(db, payload):
+    user_id = parse_user_id(payload)
+    rows = database.items(db, user_id)
     if rows is None:
         return None
     return {"user_items": [
@@ -287,12 +287,12 @@ def test_saved_items(db, payload):
     ]}
 
 
-def test_item_parameters(db, payload):
-    user_id = test_user_id(payload)
+def item_parameters(db, payload):
+    user_id = parse_user_id(payload)
     item_id = payload.get("itm_id")
     if type(item_id) is not int or not -(2 ** 31) <= item_id < 2 ** 31:
         raise ValueError("invalid item identifier")
-    row = save_storage.item_parameters(db, user_id, item_id)
+    row = database.item_parameters(db, user_id, item_id)
     if row is None:
         return None
     if row[0] is None:
@@ -307,12 +307,12 @@ def test_item_parameters(db, payload):
     }}
 
 
-def test_login_bonus(db, payload):
-    user_id = test_user_id(payload)
+def login_bonus(db, payload):
+    user_id = parse_user_id(payload)
     mode = payload.get("rmode")
     if type(mode) is not int or mode not in (0, 1):
         raise ValueError("invalid test request")
-    if save_storage.supported_character(db, user_id) is None:
+    if database.supported_character(db, user_id) is None:
         return None
     # 本地暂不发放奖励；模式 0 不触发奖励动画，模式 1 返回空白查看页。
     return {
@@ -324,13 +324,13 @@ def test_login_bonus(db, payload):
     }
 
 
-def test_mail_count(db, payload):
-    count = save_storage.unopened_mail_count(db, test_user_id(payload))
+def mail_count(db, payload):
+    count = database.unopened_mail_count(db, parse_user_id(payload))
     return {"notOpenNum": count} if count is not None else None
 
 
 def record_tutorial_mission_battle(db, payload):
-    user_id = test_user_id(payload)
+    user_id = parse_user_id(payload)
     counters = (
         "max_chain_num", "sp_attack_num", "enemy_dead_num",
         "delete_block_fire_num", "delete_block_ice_num", "delete_block_storm_num",
@@ -346,12 +346,12 @@ def record_tutorial_mission_battle(db, payload):
         raise ValueError("invalid mission battle enemies")
     data = {key: payload[key] for key in counters}
     data["defeat_enemy_array"] = enemies
-    return save_storage.record_tutorial_mission_battle(
+    return database.record_tutorial_mission_battle(
         db, user_id, json.dumps(data, sort_keys=True, separators=(",", ":")))
 
 
-def test_boss_result(db, payload):
-    character_id = test_tutorial_character(db, payload)
+def boss_result(db, payload):
+    character_id = tutorial_character(db, payload)
     if character_id is None:
         return None
     damage = payload.get("damage")
@@ -360,7 +360,7 @@ def test_boss_result(db, payload):
             or type(rate) not in (int, float) or not 0 <= rate <= 3.4028235e38
             or not math.isfinite(rate)):
         raise ValueError("invalid tutorial result")
-    bp = save_storage.record_tutorial_boss_result(db, payload["user_id"], damage, rate)
+    bp = database.record_tutorial_boss_result(db, payload["user_id"], damage, rate)
     if bp is None:
         return None
     return tutorial_fixture.build_tutorial_boss_result(damage, bp, character_id)
@@ -372,11 +372,11 @@ def record_tutorial_story_played(db, payload):
                 for name in ("session_id", "user_id", "device_id"))
             or len(user_id.encode("utf-8")) > 256):
         raise ValueError("invalid tutorial request")
-    return save_storage.record_story_played(db, user_id, payload["adv_part_id"],
+    return database.record_story_played(db, user_id, payload["adv_part_id"],
                                             payload["event_type"])
 
 
-def test_save_request(db, path, payload):
+def save_request(db, path, payload):
     user_id = payload.get("user_id")
     if not isinstance(user_id, str) or not user_id or len(user_id.encode("utf-8")) > 256:
         raise ValueError("invalid user identifier")
@@ -386,6 +386,6 @@ def test_save_request(db, path, payload):
         if (type(character_id) is not int or not -(2 ** 31) <= character_id < 2 ** 31
                 or not isinstance(invite_code, str)):
             raise ValueError("invalid save request")
-        save_storage.create_save(db, user_id, character_id)
+        database.create_save(db, user_id, character_id)
         return {}
-    return {"result": 1 if save_storage.save_exists(db, user_id) else 0}
+    return {"result": 1 if database.save_exists(db, user_id) else 0}

@@ -3,9 +3,11 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-
+from unittest import mock
+import database
 import mail
+import wallet
+from . import fixtures
 
 
 class MailTests(unittest.TestCase):
@@ -13,34 +15,16 @@ class MailTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.db = os.path.join(self.directory.name, "mail.sqlite")
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.executescript("""
-                CREATE TABLE original_test_saves (
-                    user_id TEXT PRIMARY KEY, character_id INTEGER NOT NULL
-                );
-                CREATE TABLE original_test_mail (
-                    user_id TEXT NOT NULL REFERENCES original_test_saves(user_id) ON DELETE CASCADE,
-                    uid TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
-                    received_at TEXT NOT NULL, is_html INTEGER NOT NULL CHECK(is_html IN (0, 1)),
-                    opened INTEGER NOT NULL CHECK(opened IN (0, 1)), PRIMARY KEY (user_id, uid)
-                );
-                CREATE TABLE local_wallets (
-                    user_id TEXT PRIMARY KEY REFERENCES original_test_saves(user_id) ON DELETE CASCADE,
-                    money INTEGER NOT NULL CHECK(typeof(money) = 'integer' AND money BETWEEN 0 AND 2147483647),
-                    anitama INTEGER NOT NULL CHECK(typeof(anitama) = 'integer' AND anitama BETWEEN 0 AND 2147483647)
-                );
-                INSERT INTO original_test_saves VALUES ('a', 1), ('b', 2);
-            """)
+        fixtures.create_saves(self.db, [("a", 1), ("b", 2)])
+        wallet.initialize(self.db)
         mail.initialize(self.db)
         mail.initialize(self.db)
 
     def insert_mail(self, user_id, uid, subject="subject", body="body",
                     received_at="2026-01-01", is_html=0, opened=0):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "INSERT INTO original_test_mail VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (user_id, uid, subject, body, received_at, is_html, opened)
-            )
+        mail.deliver(self.db, user_id, uid, subject, body, received_at, bool(is_html))
+        if opened:
+            mail.open_mail(self.db, user_id, uid)
 
     def test_listing_pagination_and_user_isolation(self):
         for i in range(23):
@@ -93,16 +77,14 @@ class MailTests(unittest.TestCase):
         self.insert_mail("a", "one")
         self.insert_mail("a", "two")
         self.insert_mail("b", "other")
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute("""
-                CREATE TRIGGER reject_two BEFORE UPDATE ON original_test_mail
-                WHEN NEW.uid = 'two' BEGIN SELECT RAISE(ABORT, 'rejected'); END
-            """)
-        with self.assertRaises(sqlite3.IntegrityError):
-            mail.open_all(self.db, "a")
+        def fail_second(transaction, user_id):
+            transaction.mark_mail_opened(user_id, "one")
+            raise sqlite3.IntegrityError("rejected")
+
+        with mock.patch.object(database.MailTransaction, "mark_all_mail_opened", fail_second):
+            with self.assertRaises(sqlite3.IntegrityError):
+                mail.open_all(self.db, "a")
         self.assertEqual(mail.count(self.db, "a"), {"notOpenNum": 2})
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute("DROP TRIGGER reject_two")
         expected = {"money": 0, "anitama": 0, "gachaPossible": False,
                     "getAdvPartStageNameList": [], "getAdvPartCharaNameList": []}
         self.assertEqual(mail.open_all(self.db, "a"), expected)
@@ -119,8 +101,7 @@ class MailTests(unittest.TestCase):
         self.assertEqual(mail.count(self.db, "a"), {"notOpenNum": 0})
 
     def test_delivery_retry_and_claim_once_in_shared_wallet(self):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute("INSERT INTO local_wallets VALUES ('a', 7, 11)")
+        fixtures.insert_wallet(self.db, "a", 7, 11)
         args = (self.db, "a", "gift", "标题", "正文", "2026-01-01", False)
         self.assertTrue(mail.deliver(*args, money=5, anitama=3))
         self.assertTrue(mail.deliver(*args, money=5, anitama=3))
@@ -132,12 +113,9 @@ class MailTests(unittest.TestCase):
         self.assertEqual(mail.open_mail(self.db, "a", "gift")["money"], 0)
         self.assertTrue(mail.deliver(*args, money=5, anitama=3))
         self.assertEqual(mail.count(self.db, "a"), {"notOpenNum": 0})
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertEqual(connection.execute(
-                "SELECT money, anitama FROM local_wallets WHERE user_id = 'a'"
-            ).fetchone(), (12, 14))
+        self.assertEqual(wallet.balance(self.db, "a"), {"money": 12, "anitama": 14})
 
-    def test_delivery_rejects_bad_values_and_preserves_legacy_rows(self):
+    def test_delivery_rejects_bad_values_and_preserves_existing_mail(self):
         args = (self.db, "a", "gift", "subject", "body", "date", False)
         self.assertIsNone(mail.deliver(self.db, "missing", "uid", "", "", "", False))
         for kwargs in ({"money": -1}, {"money": True}, {"anitama": mail.MAX_INT + 1},
@@ -146,10 +124,10 @@ class MailTests(unittest.TestCase):
                 mail.deliver(*args, **kwargs)
         with self.assertRaises(ValueError):
             mail.deliver(self.db, "a", "gift", "", "", "", 1)
-        self.insert_mail("a", "legacy")
+        self.insert_mail("a", "existing")
         with self.assertRaises(ValueError):
-            mail.deliver(self.db, "a", "legacy", "subject", "body", "2026-01-01", False)
-        self.assertEqual(mail.open_mail(self.db, "a", "legacy")["money"], 0)
+            mail.deliver(self.db, "a", "existing", "changed", "body", "2026-01-01", False)
+        self.assertEqual(mail.open_mail(self.db, "a", "existing")["money"], 0)
 
     def test_open_all_claims_once_and_isolates_users(self):
         for user, uid, money, anitama in (("a", "x", 5, 1), ("a", "y", 7, 2),
@@ -160,34 +138,24 @@ class MailTests(unittest.TestCase):
         self.assertEqual((result["money"], result["anitama"]), (7, 2))
         self.assertEqual(mail.open_all(self.db, "a")["money"], 0)
         self.assertEqual(mail.count(self.db, "b"), {"notOpenNum": 1})
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertEqual(connection.execute(
-                "SELECT money, anitama FROM local_wallets WHERE user_id = 'a'"
-            ).fetchone(), (12, 3))
-            self.assertIsNone(connection.execute(
-                "SELECT 1 FROM local_wallets WHERE user_id = 'b'"
-            ).fetchone())
+        self.assertEqual(wallet.balance(self.db, "a"), {"money": 12, "anitama": 3})
+        with database.inventory_transaction(self.db) as transaction:
+            self.assertIsNone(transaction.wallet_balance("b"))
 
     def test_overflow_and_update_failure_roll_back_claim(self):
         mail.deliver(self.db, "a", "gift", "", "", "", False, money=1)
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute("INSERT INTO local_wallets VALUES ('a', ?, 0)", (mail.MAX_INT,))
+        fixtures.insert_wallet(self.db, "a", mail.MAX_INT, 0)
         with self.assertRaises(OverflowError):
             mail.open_all(self.db, "a")
         self.assertEqual(mail.count(self.db, "a"), {"notOpenNum": 1})
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            self.assertEqual(connection.execute("SELECT claimed FROM local_mail_rewards").fetchone(), (0,))
-            connection.execute("UPDATE local_wallets SET money = 0")
-            connection.execute("""
-                CREATE TRIGGER reject_read BEFORE UPDATE ON original_test_mail
-                BEGIN SELECT RAISE(ABORT, 'rejected'); END
-            """)
-        with self.assertRaises(sqlite3.IntegrityError):
-            mail.open_mail(self.db, "a", "gift")
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertEqual(connection.execute("SELECT money FROM local_wallets").fetchone(), (0,))
-            self.assertEqual(connection.execute("SELECT claimed FROM local_mail_rewards").fetchone(), (0,))
+        fixtures.update_wallet(self.db, "a", 0, 0)
+        with mock.patch.object(database.MailTransaction, "mark_mail_opened",
+                               side_effect=sqlite3.IntegrityError("rejected")):
+            with self.assertRaises(sqlite3.IntegrityError):
+                mail.open_mail(self.db, "a", "gift")
+        self.assertEqual(wallet.balance(self.db, "a"), {"money": 0, "anitama": 0})
         self.assertEqual(mail.count(self.db, "a"), {"notOpenNum": 1})
+        self.assertEqual(mail.open_mail(self.db, "a", "gift")["money"], 1)
 
     def test_concurrent_single_and_all_claim_exactly_once(self):
         mail.deliver(self.db, "a", "gift", "", "", "", False, money=10, anitama=2)
@@ -197,23 +165,15 @@ class MailTests(unittest.TestCase):
                            else mail.open_all(self.db, "a")), range(16)))
         self.assertEqual(sum(result["money"] for result in results), 10)
         self.assertEqual(sum(result["anitama"] for result in results), 2)
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertEqual(connection.execute(
-                "SELECT money, anitama FROM local_wallets WHERE user_id = 'a'"
-            ).fetchone(), (10, 2))
+        self.assertEqual(wallet.balance(self.db, "a"), {"money": 10, "anitama": 2})
 
     def test_delivery_atomic_and_concurrent_idempotency(self):
         args = (self.db, "a", "gift", "subject", "body", "date", False)
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute("""
-                CREATE TRIGGER reject_reward BEFORE INSERT ON local_mail_rewards
-                BEGIN SELECT RAISE(ABORT, 'rejected'); END
-            """)
-        with self.assertRaises(sqlite3.IntegrityError):
-            mail.deliver(*args, money=3)
+        with mock.patch.object(database.MailTransaction, "add_mail_reward",
+                               side_effect=sqlite3.IntegrityError("rejected")):
+            with self.assertRaises(sqlite3.IntegrityError):
+                mail.deliver(*args, money=3)
         self.assertEqual(mail.count(self.db, "a"), {"notOpenNum": 0})
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute("DROP TRIGGER reject_reward")
         with ThreadPoolExecutor(max_workers=8) as executor:
             results = list(executor.map(lambda _: mail.deliver(*args, money=3), range(12)))
         self.assertEqual(results, [True] * 12)

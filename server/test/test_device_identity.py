@@ -2,13 +2,12 @@ import http.client
 import hashlib
 import json
 import os
-import sqlite3
 import tempfile
 import threading
 import unittest
-from contextlib import closing
 
 import app
+import database
 
 
 class DeviceIdentityTest(unittest.TestCase):
@@ -66,13 +65,10 @@ class DeviceIdentityTest(unittest.TestCase):
         ):
             self.assertEqual(self.request("/local/identities/verify", changed_body, changed_headers)[0],
                              401)
-        with closing(sqlite3.connect(self.db)) as connection:
-            row = connection.execute(
-                "SELECT token_hash, device_hash FROM local_identities WHERE user_id = ?",
-                (identity["user_id"],),
-            ).fetchone()
-        self.assertEqual(row[0], hashlib.sha256(identity["local_token"].encode()).digest())
-        self.assertEqual(row[1], hashlib.sha256(b"device-for-test").digest())
+        digest = hashlib.sha256(identity["local_token"].encode()).digest()
+        with database.device_identity_transaction(self.db) as transaction:
+            self.assertEqual(transaction.device_hash(identity["user_id"], digest),
+                             hashlib.sha256(b"device-for-test").digest())
 
     def test_isolation_validation_and_opt_in(self):
         first = self.request("/local/identities", {"device_id": "same-device"})[1]
@@ -106,11 +102,9 @@ class DeviceIdentityTest(unittest.TestCase):
             self.assertEqual(self.request("/local/sessions/verify", claim, headers),
                              (200, {"valid": True}))
         self.assertNotIn(session, "".join(logs.output))
-        with closing(sqlite3.connect(self.db)) as connection:
-            row = connection.execute(
-                "SELECT session_hash FROM local_sessions WHERE user_id = ?", (identity["user_id"],)
-            ).fetchone()
-        self.assertEqual(row[0], hashlib.sha256(session.encode()).digest())
+        with database.device_identity_transaction(self.db) as transaction:
+            self.assertEqual(transaction.session_hash(identity["user_id"]),
+                             hashlib.sha256(session.encode()).digest())
 
         self.stop_server()
         self.start_server()

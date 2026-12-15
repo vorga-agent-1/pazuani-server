@@ -13,59 +13,16 @@ class InventoryConflict(LookupError):
 
 
 def initialize(db):
-    with database.connect(db) as connection:
-        connection.executescript("""
-            CREATE TABLE IF NOT EXISTS local_character_instances (
-                user_id TEXT NOT NULL REFERENCES original_test_saves(user_id) ON DELETE CASCADE,
-                char_id INTEGER NOT NULL CHECK(typeof(char_id) = 'integer' AND char_id BETWEEN 0 AND 2147483647),
-                serial_no INTEGER NOT NULL CHECK(typeof(serial_no) = 'integer' AND serial_no BETWEEN 0 AND 2147483647),
-                data TEXT NOT NULL,
-                PRIMARY KEY (user_id, char_id, serial_no)
-            );
-            CREATE TABLE IF NOT EXISTS local_character_test_bootstrap (
-                user_id TEXT PRIMARY KEY REFERENCES original_test_saves(user_id) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS local_character_formation (
-                user_id TEXT PRIMARY KEY REFERENCES original_test_saves(user_id) ON DELETE CASCADE,
-                equip_tbl_id INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS local_character_formation_tables (
-                user_id TEXT NOT NULL REFERENCES original_test_saves(user_id) ON DELETE CASCADE,
-                tbl_id INTEGER NOT NULL,
-                PRIMARY KEY (user_id, tbl_id)
-            );
-            CREATE TABLE IF NOT EXISTS local_character_formation_slots (
-                user_id TEXT NOT NULL,
-                tbl_id INTEGER NOT NULL,
-                position INTEGER NOT NULL,
-                char_id INTEGER,
-                serial_no INTEGER,
-                PRIMARY KEY (user_id, tbl_id, position),
-                FOREIGN KEY (user_id, tbl_id) REFERENCES local_character_formation_tables(user_id, tbl_id)
-                    ON DELETE CASCADE,
-                FOREIGN KEY (user_id, char_id, serial_no)
-                    REFERENCES local_character_instances(user_id, char_id, serial_no),
-                CHECK ((char_id IS NULL AND serial_no IS NULL) OR
-                       (char_id IS NOT NULL AND serial_no IS NOT NULL))
-            );
-        """)
+    database.initialize_character_inventory(db)
 
 
 def _integer(value):
     return type(value) is int and 0 <= value <= MAX_INT
 
 
-def _save_exists(connection, user_id):
-    return connection.execute(
-        "SELECT 1 FROM original_test_saves WHERE user_id = ?", (user_id,)
-    ).fetchone() is not None
-
-
-def test_bootstrapped(db, user_id):
-    with database.connect(db) as connection:
-        return connection.execute(
-            "SELECT 1 FROM local_character_test_bootstrap WHERE user_id = ?", (user_id,)
-        ).fetchone() is not None
+def starter_inventory_initialized(db, user_id):
+    with database.character_inventory_transaction(db) as transaction:
+        return transaction.starter_inventory_initialized(user_id)
 
 
 def _encode_character(character):
@@ -88,74 +45,37 @@ def _encode_character(character):
 def grant(db, user_id, character):
     """仅供服务内部授予已经准备好的实例，不提供客户端授予接口。"""
     data = _encode_character(character)
-    with database.connect(db) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if not _save_exists(connection, user_id):
+    with database.character_inventory_transaction(db, write=True) as transaction:
+        if not transaction.save_exists(user_id):
             return None
-        connection.execute(
-            "INSERT INTO local_character_instances VALUES (?, ?, ?, ?)",
-            (user_id, character["char_id"], character["serial_no"], data),
-        )
-        connection.commit()
+        transaction.add_character(user_id, character["char_id"], character["serial_no"], data)
+        transaction.commit()
         return True
 
 
-def bootstrap_test_character(db, user_id, character):
-    """由已有测试存档及教程测试角色初始化，不覆盖现有库存或编队。"""
+def initialize_starter_inventory(db, user_id, character):
+    """由已有存档及模拟教程角色初始化，不覆盖现有库存或编队。"""
     data = _encode_character(character)
-    with database.connect(db) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        with connection:
-            row = connection.execute(
-                "SELECT character_id FROM original_test_saves WHERE user_id = ?", (user_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            if connection.execute(
-                "SELECT 1 FROM local_character_test_bootstrap WHERE user_id = ?", (user_id,)
-            ).fetchone():
-                return True
-            if row[0] != character["char_id"]:
-                raise ValueError("test starter does not match save")
-            for table in ("local_character_instances", "local_character_formation",
-                          "local_character_formation_tables"):
-                if connection.execute(
-                    f"SELECT 1 FROM {table} WHERE user_id = ? LIMIT 1", (user_id,)
-                ).fetchone():
-                    raise InventoryConflict("character inventory already initialized")
-            connection.execute(
-                "INSERT INTO local_character_instances VALUES (?, ?, ?, ?)",
-                (user_id, character["char_id"], character["serial_no"], data),
-            )
-            connection.execute(
-                "INSERT INTO local_character_formation_tables VALUES (?, 0)", (user_id,)
-            )
-            connection.execute(
-                "INSERT INTO local_character_formation_slots VALUES (?, 0, 0, ?, ?)",
-                (user_id, character["char_id"], character["serial_no"]),
-            )
-            for position in range(1, 5):
-                connection.execute(
-                    "INSERT INTO local_character_formation_slots VALUES (?, 0, ?, NULL, NULL)",
-                    (user_id, position),
-                )
-            connection.execute(
-                "INSERT INTO local_character_formation VALUES (?, 0)", (user_id,)
-            )
-            connection.execute(
-                "INSERT INTO local_character_test_bootstrap VALUES (?)", (user_id,)
-            )
+    with database.character_inventory_transaction(db, write=True, auto_commit=True) as transaction:
+        row = transaction.starter_character(user_id)
+        if row is None:
+            return None
+        if transaction.starter_inventory_initialized(user_id):
             return True
+        if row[0] != character["char_id"]:
+            raise ValueError("starter character does not match save")
+        if transaction.has_inventory_or_formation(user_id):
+            raise InventoryConflict("character inventory already initialized")
+        transaction.add_character(user_id, character["char_id"], character["serial_no"], data)
+        transaction.initialize_starter_formation(user_id, character["char_id"], character["serial_no"])
+        return True
 
 
 def stock(db, user_id):
-    with database.connect(db) as connection:
-        if not _save_exists(connection, user_id):
+    with database.character_inventory_transaction(db) as transaction:
+        if not transaction.save_exists(user_id):
             return None
-        rows = connection.execute(
-            "SELECT data FROM local_character_instances WHERE user_id = ? ORDER BY char_id, serial_no",
-            (user_id,),
-        ).fetchall()
+        rows = transaction.character_stock(user_id)
         return {"stock_array": [json.loads(row[0]) for row in rows]}
 
 
@@ -165,13 +85,10 @@ def mypage_stock(db, user_id):
 
 
 def count(db, user_id):
-    with database.connect(db) as connection:
-        if not _save_exists(connection, user_id):
+    with database.character_inventory_transaction(db) as transaction:
+        if not transaction.save_exists(user_id):
             return None
-        row = connection.execute(
-            "SELECT COUNT(*) FROM local_character_instances WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        return {"num": row[0]}
+        return {"num": transaction.character_count(user_id)}
 
 
 def save_formation(db, user_id, equip_tbl_id, tables):
@@ -196,72 +113,36 @@ def save_formation(db, user_id, equip_tbl_id, tables):
             if key in seen_characters:
                 raise ValueError("duplicate formation character")
             seen_characters.add(key)
-    with database.connect(db) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if not _save_exists(connection, user_id):
+    with database.character_inventory_transaction(db, write=True) as transaction:
+        if not transaction.save_exists(user_id):
             return None
         if equip_tbl_id is None:
-            current = connection.execute(
-                "SELECT equip_tbl_id FROM local_character_formation WHERE user_id = ?", (user_id,)
-            ).fetchone()
+            current = transaction.selected_formation(user_id)
             if current is None:
                 raise LookupError("formation not initialized")
             equip_tbl_id = current[0]
         for table in tables:
             for slot in table["slotList"]:
-                if slot is not None and not connection.execute(
-                    "SELECT 1 FROM local_character_instances WHERE user_id = ? AND char_id = ? AND serial_no = ?",
-                    (user_id, slot["id"], slot["sn"]),
-                ).fetchone():
+                if slot is not None and not transaction.owns_character(user_id, slot["id"], slot["sn"]):
                     raise LookupError("formation character not owned")
         for table in tables:
             table_id = table["tblId"]
-            connection.execute(
-                "INSERT OR IGNORE INTO local_character_formation_tables VALUES (?, ?)",
-                (user_id, table_id),
-            )
-            connection.execute(
-                "DELETE FROM local_character_formation_slots WHERE user_id = ? AND tbl_id = ?",
-                (user_id, table_id),
-            )
-            for position, slot in enumerate(table["slotList"]):
-                connection.execute(
-                    "INSERT INTO local_character_formation_slots VALUES (?, ?, ?, ?, ?)",
-                    (user_id, table_id, position, None if slot is None else slot["id"],
-                     None if slot is None else slot["sn"]),
-                )
-        if not connection.execute(
-            "SELECT 1 FROM local_character_formation_tables WHERE user_id = ? AND tbl_id = ?",
-            (user_id, equip_tbl_id),
-        ).fetchone():
+            transaction.replace_formation(user_id, table_id, table["slotList"])
+        if not transaction.formation_exists(user_id, equip_tbl_id):
             raise LookupError("selected formation not found")
-        connection.execute(
-            "INSERT INTO local_character_formation VALUES (?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET equip_tbl_id = excluded.equip_tbl_id",
-            (user_id, equip_tbl_id),
-        )
-        connection.commit()
+        transaction.select_formation(user_id, equip_tbl_id)
+        transaction.commit()
         return True
 
 
 def equip_data(db, user_id):
-    with database.connect(db) as connection:
-        connection.execute("BEGIN")
-        if not _save_exists(connection, user_id):
+    with database.character_inventory_transaction(db, snapshot=True) as transaction:
+        if not transaction.save_exists(user_id):
             return None
-        selected = connection.execute(
-            "SELECT equip_tbl_id FROM local_character_formation WHERE user_id = ?", (user_id,)
-        ).fetchone()
+        selected = transaction.selected_formation(user_id)
         if selected is None:
             raise LookupError("formation not initialized")
-        rows = connection.execute(
-            "SELECT t.tbl_id, s.position, c.data FROM local_character_formation_tables t "
-            "LEFT JOIN local_character_formation_slots s ON s.user_id = t.user_id AND s.tbl_id = t.tbl_id "
-            "LEFT JOIN local_character_instances c ON c.user_id = s.user_id "
-            "AND c.char_id = s.char_id AND c.serial_no = s.serial_no "
-            "WHERE t.user_id = ? ORDER BY t.tbl_id, s.position",
-            (user_id,),
-        ).fetchall()
+        rows = transaction.formation_data(user_id)
         tables = []
         for table_id, position, data in rows:
             if not tables or tables[-1]["tbl_id"] != table_id:

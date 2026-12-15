@@ -22,18 +22,19 @@ import mail
 import recovery
 import restaurant
 import service
-import save_storage
+import database
+from . import fixtures
 import wire_protocol
 
 
 class WireProtocolTest(unittest.TestCase):
     def test_rejected_request_consumes_bounded_body(self):
         with tempfile.TemporaryDirectory() as directory:
-            with mock.patch.object(app, "original_test_address", return_value=True):
+            with mock.patch.object(app, "signed_protocol_address", return_value=True):
                 disabled = app.AccountServer(("127.0.0.1", 0), os.path.join(directory, "disabled.sqlite"))
                 enabled = app.AccountServer(
                     ("127.0.0.1", 0), os.path.join(directory, "enabled.sqlite"),
-                    original_config=(b"cipher", b"signature", 63000), original_test_enabled=True)
+                    original_config=(b"cipher", b"signature", 63000), signed_protocol_enabled=True)
             servers = (disabled, enabled)
             threads = [threading.Thread(target=server.serve_forever) for server in servers]
             for thread in threads:
@@ -157,7 +158,7 @@ class WireProtocolTest(unittest.TestCase):
             thread.start()
             try:
                 listen_address = server.server_address
-                server.original_test_enabled = True
+                server.signed_protocol_enabled = True
                 connection = http.client.HTTPConnection(*listen_address, timeout=5)
                 connection.request("GET", "/news?id=17&device_os=android&ver_code=v63000")
                 response = connection.getresponse()
@@ -173,7 +174,7 @@ class WireProtocolTest(unittest.TestCase):
                     self.assertEqual(response.status, expected)
                     response.read()
                     connection.close()
-                server.original_test_enabled = False
+                server.signed_protocol_enabled = False
                 connection = http.client.HTTPConnection(*listen_address, timeout=5)
                 connection.request("GET", "/news")
                 response = connection.getresponse()
@@ -266,10 +267,10 @@ class WireProtocolTest(unittest.TestCase):
         self.assertIn('method=POST path="/~app03/v63000/request_mypage_stage.php" '
                       'status=404 handler=unmatched', logs.output[0])
         self.assertNotIn("secret", logs.output[0])
-        handler.request_handler = "original_test"
+        handler.request_handler = "signed_protocol"
         with self.assertLogs(level="INFO") as logs:
             handler.log_request(404)
-        self.assertIn("status=404 handler=original_test", logs.output[0])
+        self.assertIn("status=404 handler=signed_protocol", logs.output[0])
         handler.path = "/api/v1/battles/" + "a" * 32 + "/result"
         with self.assertLogs(level="INFO") as logs:
             handler.log_request(200)
@@ -280,7 +281,7 @@ class WireProtocolTest(unittest.TestCase):
         handler = object.__new__(app.AccountHandler)
         handler.command = "POST"
         handler.receive_body = mock.Mock()
-        handler.original_test_post = mock.Mock()
+        handler.signed_protocol_post = mock.Mock()
         handler.respond = mock.Mock()
         handler.request_handler = "unmatched"
         handler.path = "/~app03/v63000/request_mypage_stage.php"
@@ -291,22 +292,22 @@ class WireProtocolTest(unittest.TestCase):
         self.assertIn("status=404 handler=unmatched", logs.output[0])
         handler.path = service.GACHA_PARAM_PATH
         app.AccountHandler.do_POST(handler)
-        handler.original_test_post.assert_called_once_with()
+        handler.signed_protocol_post.assert_called_once_with()
         with self.assertLogs(level="INFO") as logs:
             handler.log_request(404)
-        self.assertIn("status=404 handler=original_test", logs.output[0])
+        self.assertIn("status=404 handler=signed_protocol", logs.output[0])
 
     def test_character_collection_signed_request(self):
         config = (b"example-cipher", b"example-signature", 63000)
         with tempfile.TemporaryDirectory() as directory:
             db = os.path.join(directory, "collection.sqlite")
-            save_storage.initialize(db)
+            database.initialize_saves(db)
             character_inventory.initialize(db)
-            service.test_save_request(db, service.SAVE_CREATE_PATH,
+            service.save_request(db, service.SAVE_CREATE_PATH,
                                       {"user_id": "1", "character_id": 7, "inviteCode": ""})
             character = {"char_id": 7, "serial_no": 0, "lv": 1, "exp": 0,
                          "param": {"em_id": 7, "model_id": 7, "em_name": "Local test"}}
-            character_inventory.bootstrap_test_character(db, "1", character)
+            character_inventory.initialize_starter_inventory(db, "1", character)
 
             def request(payload, signature_override=None, inventory_enabled=True, full_test_user=None,
                         path=service.CHARACTER_COLLECTION_PATH):
@@ -323,11 +324,11 @@ class WireProtocolTest(unittest.TestCase):
                 handler.rfile = io.BytesIO(body)
                 handler.wfile = io.BytesIO()
                 handler.server = SimpleNamespace(
-                    db=db, original_config=config, character_inventory_test=inventory_enabled,
+                    db=db, original_config=config, character_inventory_enabled=inventory_enabled,
                     character_catalog={
                         9: {"id": 9, "name": "Local", "model_id": 9, "rarity": 0}
-                    }, character_test_defaults=True, collection_full_test_user=full_test_user)
-                handler.original_test_available = mock.Mock(return_value=True)
+                    }, character_placeholder_defaults=True, collection_override_user=full_test_user)
+                handler.signed_protocol_available = mock.Mock(return_value=True)
                 handler.send_response = mock.Mock()
                 handler.send_header = mock.Mock()
                 handler.end_headers = mock.Mock()
@@ -337,7 +338,7 @@ class WireProtocolTest(unittest.TestCase):
 
             claim = {"user_id": "1", "session_id": "session", "device_id": "device"}
             handler = request(claim)
-            self.assertEqual(handler.request_handler, "original_test")
+            self.assertEqual(handler.request_handler, "signed_protocol")
             handler.send_response.assert_called_once_with(200)
             plaintext = wire_protocol.transform(base64.b64decode(handler.wfile.getvalue()), config[0]).decode()
             signature, header, body = plaintext.split("\n", 2)
@@ -387,7 +388,7 @@ class WireProtocolTest(unittest.TestCase):
         handler = object.__new__(app.AccountHandler)
         handler.command = "POST"
         handler.path = service.GACHA_PARAM_PATH + "?example=value"
-        handler.request_handler = "original_test"
+        handler.request_handler = "signed_protocol"
         handler.headers = mock.Mock()
         handler.headers.raw_items.return_value = [("Authorization", "example-credential")]
         handler.request_body = b'{"example":"body"}'
@@ -409,10 +410,10 @@ class WireProtocolTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app.AccountServer(("127.0.0.1", 0), "unused.sqlite")
         with mock.patch.dict(os.environ, {"PAZUANI_LOCAL_DIAGNOSTIC_LOG": app.__file__}):
-            with mock.patch.object(app, "original_test_address", return_value=True):
+            with mock.patch.object(app, "signed_protocol_address", return_value=True):
                 with self.assertRaises(ValueError):
                     app.AccountServer(("127.0.0.1", 0), "unused.sqlite",
-                                      original_test_enabled=True)
+                                      signed_protocol_enabled=True)
 
     def test_diagnostics_are_opt_in_and_isolated_from_access_log(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -425,8 +426,8 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertIsNone(server.diagnostic_stream)
                 server.server_close()
             with mock.patch.dict(os.environ, {"PAZUANI_LOCAL_DIAGNOSTIC_LOG": diagnostic}, clear=True):
-                with mock.patch.object(app, "original_test_address", return_value=True):
-                    server = app.AccountServer(("127.0.0.1", 0), db, original_test_enabled=True)
+                with mock.patch.object(app, "signed_protocol_address", return_value=True):
+                    server = app.AccountServer(("127.0.0.1", 0), db, signed_protocol_enabled=True)
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
@@ -459,10 +460,10 @@ class WireProtocolTest(unittest.TestCase):
             for value, local in ((diagnostic, False), ("relative.log", True), (app.__file__, True)):
                 with self.subTest(value=value, local=local):
                     with mock.patch.dict(os.environ, {"PAZUANI_LOCAL_DIAGNOSTIC_LOG": value}, clear=True):
-                        with mock.patch.object(app, "original_test_address", return_value=True):
+                        with mock.patch.object(app, "signed_protocol_address", return_value=True):
                             with self.assertRaises(ValueError):
                                 app.AccountServer(("127.0.0.1", 0), os.path.join(directory, "db.sqlite"),
-                                                  original_test_enabled=local)
+                                                  signed_protocol_enabled=local)
 
     def test_diagnostics_allow_runtime_beside_deployed_server(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -471,10 +472,10 @@ class WireProtocolTest(unittest.TestCase):
             with open(diagnostic, "w", encoding="utf-8"):
                 pass
             with (mock.patch.object(app, "__file__", source),
-                  mock.patch.object(app, "original_test_address", return_value=True),
+                  mock.patch.object(app, "signed_protocol_address", return_value=True),
                   mock.patch.dict(os.environ, {"PAZUANI_LOCAL_DIAGNOSTIC_LOG": diagnostic}, clear=True)):
                 server = app.AccountServer(("127.0.0.1", 0), os.path.join(directory, "db.sqlite"),
-                                           original_test_enabled=True)
+                                           signed_protocol_enabled=True)
                 server.server_close()
             self.assertTrue(server.diagnostic_stream.closed)
 
@@ -483,9 +484,9 @@ class WireProtocolTest(unittest.TestCase):
         path = "/~app03/v63000/request_CharaParameter.php"
         with tempfile.TemporaryDirectory() as directory:
             db = os.path.join(directory, "db.sqlite")
-            with mock.patch.object(app, "original_test_address", return_value=True):
+            with mock.patch.object(app, "signed_protocol_address", return_value=True):
                 server = app.AccountServer(("127.0.0.1", 0), db, original_config=config,
-                                           original_test_enabled=True)
+                                           signed_protocol_enabled=True)
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
 
@@ -502,7 +503,7 @@ class WireProtocolTest(unittest.TestCase):
                     self.assertEqual(request(method, path),
                                      (404, {"error": "not found"}))
                 self.assertEqual(request("POST", "/~app03/v63000/not_declared.php")[0], 404)
-                server.original_test_enabled = False
+                server.signed_protocol_enabled = False
                 self.assertEqual(request("POST", path)[0], 404)
             finally:
                 server.shutdown()
@@ -520,26 +521,26 @@ class WireProtocolTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     service.load_character_catalog(path)
 
-    def test_original_test_saves_require_explicit_loopback_mode(self):
+    def test_signed_protocol_saves_require_explicit_loopback_mode(self):
         config = (b"test-cipher", b"test-signature", 63000)
         with tempfile.TemporaryDirectory() as directory:
             db = os.path.join(directory, "db.sqlite")
             for address in (("0.0.0.0", 53164), ("127.0.0.1", 0), ("127.0.0.1", 53166)):
                 with self.assertRaises(ValueError):
-                    app.AccountServer(address, db, original_config=config, original_test_enabled=True)
+                    app.AccountServer(address, db, original_config=config, signed_protocol_enabled=True)
             with self.assertRaises(ValueError):
-                app.AccountServer(("127.0.0.1", 0), db, character_test_defaults=True)
+                app.AccountServer(("127.0.0.1", 0), db, character_placeholder_defaults=True)
             with self.assertRaises(ValueError):
-                app.AccountServer(("127.0.0.1", 0), db, restaurant_test_defaults=True)
+                app.AccountServer(("127.0.0.1", 0), db, restaurant_sample_rules=True)
             with self.assertRaises(ValueError):
-                app.AccountServer(("127.0.0.1", 0), db, character_inventory_test=True)
+                app.AccountServer(("127.0.0.1", 0), db, character_inventory_enabled=True)
             with self.assertRaises(ValueError):
                 app.AccountServer(("127.0.0.1", 0), db, recovery_rules=recovery.Rules(3, 10, 2, 20))
-            self.assertTrue(app.original_test_address(("127.0.0.1", 53164)))
-            self.assertTrue(app.original_test_address(("127.0.0.1", 53165)))
-            with mock.patch.object(app, "original_test_address", return_value=True):
+            self.assertTrue(app.signed_protocol_address(("127.0.0.1", 53164)))
+            self.assertTrue(app.signed_protocol_address(("127.0.0.1", 53165)))
+            with mock.patch.object(app, "signed_protocol_address", return_value=True):
                 server = app.AccountServer(("127.0.0.1", 0), db, original_config=config,
-                                           original_test_enabled=True)
+                                           signed_protocol_enabled=True)
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             listen_address = server.server_address
@@ -766,17 +767,17 @@ class WireProtocolTest(unittest.TestCase):
                                  ("Local test", 0, [], []))
                 server.character_catalog = {}
                 self.assertEqual(request(service.HOME_PARAM_PATH, home_menu)[0], 404)
-                server.character_test_defaults = True
+                server.character_placeholder_defaults = True
                 with self.assertLogs(level="WARNING"):
                     self.assertEqual(request(service.HOME_PARAM_PATH, home_menu)[1]["pp"],
                                      [{"iImageNo": 1, "iAttribute": 0}])
-                server.character_test_defaults = False
+                server.character_placeholder_defaults = False
                 server.character_catalog = None
                 inventory_user = {**claim, "user_id": "inventory-test"}
                 self.assertEqual(request(service.SAVE_CREATE_PATH,
                                          {**create, "user_id": "inventory-test"}), (200, {}))
                 self.assertEqual(request(service.CHARACTER_STOCK_PATH, inventory_user)[0], 503)
-                server.character_inventory_test = True
+                server.character_inventory_enabled = True
                 self.assertEqual(request(service.CHARACTER_STOCK_PATH, inventory_user)[0], 503)
                 server.character_catalog = {
                     123: {"id": 123, "name": "Synthetic", "model_id": 42, "rarity": 1}}
@@ -794,7 +795,7 @@ class WireProtocolTest(unittest.TestCase):
                 status_path = "/~app03/v63000/request_chara_status.php"
                 description_path = "/~app03/v63000/request_chara_description.php"
                 self.assertEqual(request(status_path, detail)[0], 503)
-                server.character_test_defaults = True
+                server.character_placeholder_defaults = True
                 code, status_data = request(status_path, detail)
                 self.assertEqual(code, 200)
                 self.assertEqual(set(status_data), {
@@ -812,7 +813,7 @@ class WireProtocolTest(unittest.TestCase):
                     self.assertEqual(request(path, {**detail, "em_id": 999999})[0], 404)
                     self.assertEqual(request(path, detail, signed=False)[0], 400)
                     self.assertEqual(request(path, {**detail, "user_id": "missing"})[0], 409)
-                server.character_test_defaults = False
+                server.character_placeholder_defaults = False
                 self.assertTrue(character_inventory.save_formation(
                     db, "inventory-test", 0, [{"tblId": 0, "slotList": [{"id": 124, "sn": 1}]}]))
                 server.character_catalog = None
@@ -861,7 +862,7 @@ class WireProtocolTest(unittest.TestCase):
                     self.assertEqual(request(service.EQUIP_DATA_PATH, inventory_user)[1]
                                      ["equipData"]["equip_tbl_id"], 1)
                 self.assertEqual(request(service.GACHA_PARAM_PATH, inventory_user)[0], 503)
-                server.character_test_defaults = True
+                server.character_placeholder_defaults = True
                 with self.assertLogs(level="WARNING"):
                     code, params = request(service.GACHA_PARAM_PATH, inventory_user)
                 self.assertEqual(code, 200)
@@ -888,15 +889,15 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertEqual(character_inventory.count(db, "inventory-test"), {"num": 3})
                 self.assertEqual(character_inventory.stock(db, "inventory-test")["stock_array"][1],
                                  result["chara_array"][0])
-                server.character_test_defaults = False
-                server.character_inventory_test = False
+                server.character_placeholder_defaults = False
+                server.character_inventory_enabled = False
                 recovery.initialize(db)
                 server.recovery_rules = recovery.Rules(3, 10, 2, 20)
-                self.assertTrue(save_storage.mark_tutorial_complete(db, "inventory-test"))
-                save_storage.create_save(db, "other-recovery", 123)
-                self.assertTrue(save_storage.mark_tutorial_complete(db, "other-recovery"))
+                self.assertTrue(database.mark_tutorial_complete(db, "inventory-test"))
+                database.create_save(db, "other-recovery", 123)
+                self.assertTrue(database.mark_tutorial_complete(db, "other-recovery"))
                 other_user = {**inventory_user, "user_id": "other-recovery"}
-                with mock.patch.object(recovery.time, "time", return_value=100):
+                with mock.patch.object(recovery.server_clock, "unix_seconds", return_value=100):
                     home = request(service.MY_PAGE_PATH, inventory_user)[1]
                     self.assertEqual((home["user_status"]["stamina"], home["user_status"]["bp"],
                                       home["user_status"]["bp_max"]), (3, 1, 2))
@@ -908,7 +909,7 @@ class WireProtocolTest(unittest.TestCase):
                                     resource="stamina", amount=2)
                     recovery.update(db, "inventory-test", server.recovery_rules,
                                     resource="bp", amount=1)
-                with mock.patch.object(recovery.time, "time", return_value=115):
+                with mock.patch.object(recovery.server_clock, "unix_seconds", return_value=115):
                     home = request(service.MY_PAGE_PATH, inventory_user)[1]
                     self.assertEqual((home["user_status"]["stamina"], home["user_status"]["bp"]),
                                      (2, 0))
@@ -920,8 +921,8 @@ class WireProtocolTest(unittest.TestCase):
                     server.recovery_rules = recovery.Rules(4, 10, 2, 20)
                     self.assertEqual(request(service.MY_PAGE_PATH, inventory_user)[0], 409)
                 server.recovery_rules = None
-                legacy_home = request(service.MY_PAGE_PATH, inventory_user)[1]
-                self.assertEqual(legacy_home["user_status"]["bp"], 1)
+                default_home = request(service.MY_PAGE_PATH, inventory_user)[1]
+                self.assertEqual(default_home["user_status"]["bp"], 1)
                 option_get = {**claim, "get_user_id": -1}
                 remote = {**claim, "rem_gacha": 1, "rem_gacha_10": 0, "rem_gacha_boss": 1,
                           "rem_battle": 0, "rem_friend": 1, "rem_help": 0, "rem_evo": 1}
@@ -965,7 +966,7 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertEqual(request(service.CHARACTER_LIST_PATH, {
                     **claim, "chara_id_list": "[32000,8]",
                 })[0], 404)
-                server.character_test_defaults = True
+                server.character_placeholder_defaults = True
                 with self.assertLogs(level="WARNING"):
                     self.assertEqual(request(service.CHARACTER_LIST_PATH, {
                         **claim, "chara_id_list": "[32000,8,7]",
@@ -983,7 +984,7 @@ class WireProtocolTest(unittest.TestCase):
                     self.assertEqual(request(service.CHARACTER_LIST_PATH, {
                         **claim, "chara_id_list": invalid,
                     })[0], 400)
-                server.character_test_defaults = False
+                server.character_placeholder_defaults = False
                 self.assertEqual(request(service.CHARACTER_LIST_PATH,
                                          character_list, signed=False)[0], 400)
                 self.assertEqual(request(service.CHARACTER_LIST_PATH, {
@@ -1203,17 +1204,17 @@ class WireProtocolTest(unittest.TestCase):
                 restaurant_user = {**claim, "user_id": "restaurant-test"}
                 self.assertEqual(request(service.SAVE_CREATE_PATH,
                                          {**create, "user_id": "restaurant-test"}), (200, {}))
-                server.restaurant_test_defaults = True
+                server.restaurant_sample_rules = True
                 self.assertEqual(request(service.RESTAURANT_DETAIL_PATH, restaurant_user)[0], 503)
-                server.character_test_defaults = True
+                server.character_placeholder_defaults = True
                 with self.assertLogs(level="WARNING"):
                     detail = request(service.RESTAURANT_DETAIL_PATH, restaurant_user)
                 self.assertEqual(detail[0], 200)
                 self.assertEqual((detail[1]["model_id"], detail[1]["chara_name"],
                                   detail[1]["manpuku_rate"], detail[1]["odango_price"]),
                                  (1, "1", 0.0, 100))
-                self.assertEqual({key: detail[1][key] for key in restaurant.LOCAL_TEST_GAUGE_LIMITS},
-                                 restaurant.LOCAL_TEST_GAUGE_LIMITS)
+                self.assertEqual({key: detail[1][key] for key in restaurant.SAMPLE_GAUGE_LIMITS},
+                                 restaurant.SAMPLE_GAUGE_LIMITS)
                 self.assertEqual(request(service.RESTAURANT_GIVE_PATH,
                                          {**restaurant_user, "osyokuji_type": True})[0], 400)
                 self.assertEqual(request(service.RESTAURANT_GIVE_PATH,
@@ -1232,8 +1233,8 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertEqual(request(service.RESTAURANT_HOME_PATH,
                                          {**restaurant_user, "is_realtime_countdown_end": False})[1]
                                  ["manpuku_rate"], 0.1)
-                server.restaurant_test_defaults = False
-                server.character_test_defaults = False
+                server.restaurant_sample_rules = False
+                server.character_placeholder_defaults = False
                 self.assertEqual(request(service.MAIL_NUM_PATH, claim),
                                  (200, {"notOpenNum": 0}))
                 self.assertEqual(request(service.MAIL_NUM_PATH,
@@ -1259,18 +1260,10 @@ class WireProtocolTest(unittest.TestCase):
                                  (200, {"notOpenNum": 1}))
                 self.assertEqual(request(service.MONEY_PATH, mail_user),
                                  (200, {"money": 5, "anitama": 2}))
-                with closing(sqlite3.connect(db)) as connection, connection:
-                    connection.execute("PRAGMA foreign_keys = ON")
-                    connection.executemany(
-                        "INSERT INTO original_test_mail VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        [("1", "a", "One", "", "", 0, 0),
-                         ("1", "b", "Two", "", "", 0, 0),
-                         ("1", "c", "Three", "", "", 0, 1)]
-                    )
-                    with self.assertRaises(sqlite3.IntegrityError):
-                        connection.execute(
-                            "INSERT INTO original_test_mail VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            ("missing", "a", "", "", "", 0, 0))
+                for uid, subject in (("a", "One"), ("b", "Two"), ("c", "Three")):
+                    self.assertTrue(mail.deliver(db, "1", uid, subject, "", "", False))
+                mail.open_mail(db, "1", "c")
+                self.assertIsNone(mail.deliver(db, "missing", "a", "", "", "", False))
                 self.assertEqual(request(service.MAIL_NUM_PATH, claim),
                                  (200, {"notOpenNum": 2}))
                 self.assertEqual(request(home_path, claim)[1]["new_mail_num"], 2)
@@ -1295,12 +1288,8 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertEqual(request(service.MONEY_PATH, claim, signed=False)[0], 400)
                 self.assertEqual(request(service.EVO_STOCK_PATH,
                                          {**claim, "user_id": "missing"})[0], 409)
-                with closing(sqlite3.connect(db)) as connection, connection:
-                    connection.execute("INSERT INTO local_wallets VALUES ('1', 17, 4)")
-                    connection.execute(
-                        "INSERT INTO local_evolution_items VALUES "
-                        "('1', 7, 2, 123, 4, 8, 5, 2, 'Local', '', 1)"
-                    )
+                fixtures.insert_wallet(db, "1", 17, 4)
+                fixtures.insert_evolution_item(db, "1", 7, 2, 123, (4, 8, 5, 2, "Local", ""))
                 self.assertEqual(request(service.MONEY_PATH, claim),
                                  (200, {"money": 17, "anitama": 4}))
                 home = request(home_path, claim)[1]["user_status"]
@@ -1325,23 +1314,11 @@ class WireProtocolTest(unittest.TestCase):
                     "use_item_id": 7, "name": "Test item", "txt": "Local test",
                     "ctgry_id": 4, "icon_id": 9,
                 }}
-                with closing(sqlite3.connect(db)) as connection, connection:
-                    connection.execute("PRAGMA foreign_keys = ON")
-                    connection.execute(
-                        "INSERT INTO original_test_user_items "
-                        "(user_id, item_id, num, use_item_id, name, txt, ctgry_id, icon_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        ("1", 42, 3, 7, "Test item", "Local test", 4, 9)
-                    )
-                    with self.assertRaises(sqlite3.IntegrityError):
-                        connection.execute(
-                            "INSERT INTO original_test_user_items VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            ("missing", 42, 3, 7, "Test item", "Local test", 4, 9)
-                        )
-                    with self.assertRaises(sqlite3.IntegrityError):
-                        connection.execute(
-                            "UPDATE original_test_user_items SET num = -1 WHERE user_id = '1'"
-                        )
+                database.put_item(db, "1", 42, 3, 7, "Test item", "Local test", 4, 9)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    database.put_item(db, "missing", 42, 3, 7, "Test item", "Local test", 4, 9)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    database.set_item_quantity(db, "1", 42, -1)
                 self.assertEqual(request(service.USER_ITEM_PATH, claim),
                                  (200, {"user_items": [item]}))
                 self.assertEqual(request(service.ITEM_PARAM_PATH,
@@ -1403,20 +1380,13 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertEqual(request(service.MISSION_BATTLE_PATH, mission), (200, ""))
                 self.assertEqual(request(service.MISSION_BATTLE_PATH,
                                          {**mission, "max_chain_num": 4})[0], 409)
-                with closing(sqlite3.connect(db)) as connection:
-                    stored = connection.execute(
-                        "SELECT parameters FROM original_test_mission_battles WHERE user_id = ?",
-                        ("1",)
-                    ).fetchone()
-                self.assertEqual(json.loads(stored[0]), {
+                stored = database.mission_battle_parameters(db, "1")
+                self.assertEqual(json.loads(stored), {
                     key: value for key, value in mission.items()
                     if key not in ("session_id", "user_id", "device_id")
                 })
-                with closing(sqlite3.connect(db)) as connection:
-                    self.assertEqual(connection.execute(
-                        "SELECT adv_part_id, event_type FROM original_test_story_played "
-                        "WHERE user_id = ? ORDER BY event_type", ("1",)
-                    ).fetchall(), [(1, 0), (1, 1), (1, 2), (1, 3)])
+                self.assertEqual(database.played_story_events(db, "1"),
+                                 [(1, 0), (1, 1), (1, 2), (1, 3)])
                 self.assertEqual(request(home_path, {**claim, "user_id": "2"})[0], 409)
                 self.assertEqual(request(home_path, {**claim, "device_id": None})[0], 400)
                 self.assertEqual(request(init_path, init), (200, ""))
@@ -1427,6 +1397,7 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertEqual(fixture["chara_id"], 123)
                 self.assertEqual(fixture["friendChara"]["char_id"], 123)
                 sequence = fixture["battleSeq"]
+                self.assertEqual(sequence["return_key"], "tutorial")
                 self.assertEqual(len(sequence["block_y"]), 5)
                 for row in sequence["block_y"]:
                     self.assertEqual(len(row["block_x"]), 6)
@@ -1481,10 +1452,7 @@ class WireProtocolTest(unittest.TestCase):
                                          {**item_param, "user_id": "2", "itm_id": 42})[0], 404)
                 self.assertEqual(request(service.MAIL_NUM_PATH, {**claim, "user_id": "2"}),
                                  (200, {"notOpenNum": 0}))
-                with closing(sqlite3.connect(db)) as connection, connection:
-                    connection.execute(
-                        "INSERT INTO original_test_mail VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        ("2", "b", "Other user", "", "", 0, 0))
+                mail.deliver(db, "2", "b", "Other user", "", "", False)
                 self.assertEqual(request(service.MAIL_NUM_PATH, {**claim, "user_id": "2"}),
                                  (200, {"notOpenNum": 1}))
                 self.assertEqual(request(service.MAIL_NUM_PATH, claim),
@@ -1497,9 +1465,7 @@ class WireProtocolTest(unittest.TestCase):
                                  (200, {"notOpenNum": 1}))
                 self.assertEqual(request(home_path, {**claim, "user_id": "2"})[1]
                                  ["user_status"]["bp"], 1)
-                with closing(sqlite3.connect(db)) as connection, connection:
-                    connection.execute(
-                        "INSERT INTO original_test_tutorial_bp VALUES (?, 0, 0)", ("2",))
+                database.set_tutorial_bp(db, "2", 0, 0)
                 self.assertEqual(request(service.USE_BP_PATH, {**claim, "user_id": "2"})[0],
                                  409)
                 self.assertEqual(request(service.BIG_BOSS_RESULT_PATH,
@@ -1542,9 +1508,7 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertEqual(request(init_path, completed)[0], 409)
                 self.assertEqual(request(service.TUTORIAL_PROGRESS_PATH, claim),
                                  (200, {"progress": 0, "new_tutorial": False}))
-                with closing(sqlite3.connect(db)) as connection, connection:
-                    connection.execute("UPDATE original_test_user_items SET num = ? "
-                                       "WHERE user_id = ? AND item_id = ?", (5, "1", 42))
+                database.set_item_quantity(db, "1", 42, 5)
                 item["num"] = 5
                 self.assertEqual(request(service.USER_ITEM_PATH, claim),
                                  (200, {"user_items": [item]}))
@@ -1554,11 +1518,7 @@ class WireProtocolTest(unittest.TestCase):
                                      ["equip_array"][0]["char_id"], 456)
                 self.assertEqual(request(service.ADV_PLAY_FLAG_PATH,
                                          {**play_flag, "user_id": "2"}), (200, ""))
-                with closing(sqlite3.connect(db)) as connection:
-                    self.assertEqual(connection.execute(
-                        "SELECT count(*) FROM original_test_story_played WHERE user_id = ?",
-                        ("2",)
-                    ).fetchone()[0], 1)
+                self.assertEqual(len(database.played_story_events(db, "2")), 1)
                 self.assertEqual(request(battle_path, {**battle, "user_id": "2"})[1]["chara_id"],
                                  456)
                 self.assertEqual(request(service.TITLE_PARAM_PATH, title),
@@ -1567,24 +1527,7 @@ class WireProtocolTest(unittest.TestCase):
                                          {**create, "character_id": 456}), (200, {}))
                 self.assertEqual(request(service.TITLE_PARAM_PATH, title),
                                  (200, {"br": 2, "title_bg_name": ""}))
-                with closing(sqlite3.connect(db)) as connection, connection:
-                    self.assertEqual(connection.execute(
-                        "SELECT character_id FROM original_test_saves WHERE user_id = '1'"
-                    ).fetchone(), (123,))
-                    connection.execute(
-                        "INSERT INTO original_test_saves VALUES (?, ?)", ("legacy", 456))
-                legacy = {**title, "user_id": "legacy"}
-                self.assertEqual(request(service.TUTORIAL_CLEAR_PATH, legacy)[0], 409)
-                self.assertEqual(request(service.USER_ITEM_PATH, legacy),
-                                 (200, {"user_items": []}))
-                self.assertEqual(request(service.MAIL_NUM_PATH, legacy),
-                                 (200, {"notOpenNum": 0}))
-                self.assertEqual(request(service.TITLE_PARAM_PATH, legacy)[0], 503)
-                self.assertEqual(request(battle_path, {**battle, "user_id": "legacy"})[0], 409)
-                self.assertEqual(request(init_path, {**init, "user_id": "legacy"})[0], 409)
-                self.assertEqual(request(service.SAVE_CREATE_PATH,
-                                         {**create, "user_id": "legacy"}), (200, {}))
-                self.assertEqual(request(service.TITLE_PARAM_PATH, legacy)[0], 503)
+                self.assertEqual(database.tutorial_character(db, "1"), 123)
                 self.assertEqual(request(service.SAVE_CHECK_PATH, claim),
                                  (200, {"result": 1}))
                 self.assertEqual(request(service.SAVE_CHECK_PATH,
@@ -1602,7 +1545,7 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertEqual(response.status, 403)
                 response.read()
                 connection.close()
-                server.original_test_enabled = False
+                server.signed_protocol_enabled = False
                 self.assertEqual(request(service.SAVE_CHECK_PATH, claim)[0], 404)
                 self.assertEqual(request(service.TOKEN_CREDENTIAL_PATH, token_request)[0],
                                  404)
@@ -1643,34 +1586,29 @@ class WireProtocolTest(unittest.TestCase):
                 self.assertEqual(response.status, 404)
                 response.read()
                 connection.close()
-                server.original_test_enabled = True
+                server.signed_protocol_enabled = True
             finally:
                 server.shutdown()
                 server.server_close()
                 thread.join()
-            self.assertEqual(service.test_save_request(
+            self.assertEqual(service.save_request(
                 db, service.SAVE_CHECK_PATH, {"user_id": "1"}), {"result": 1})
-            save_storage.initialize(db)
-            self.assertEqual(service.test_mail_count(db, claim), {"notOpenNum": 1})
+            database.initialize_saves(db)
+            self.assertEqual(service.mail_count(db, claim), {"notOpenNum": 1})
             self.assertTrue(service.record_tutorial_mission_battle(db, mission))
             self.assertFalse(service.record_tutorial_mission_battle(
                 db, {**mission, "max_chain_num": 4}))
-            self.assertEqual(save_storage.tutorial_bp(db, "1"), 0)
-            self.assertEqual(service.test_boss_result(db, boss_result), result)
-            self.assertTrue(save_storage.consume_tutorial_bp(db, "1"))
-            self.assertEqual(save_storage.tutorial_bp(db, "1"), 0)
-            self.assertEqual(service.test_saved_items(db, claim), {"user_items": [item]})
-            self.assertTrue(save_storage.tutorial_pending(db, "1"))
-            self.assertFalse(save_storage.tutorial_pending(db, "boss-failure"))
-            self.assertTrue(save_storage.is_tutorial_complete(db, "boss-failure"))
-            self.assertTrue(save_storage.mark_tutorial_complete(db, "boss-failure"))
-            self.assertFalse(save_storage.tutorial_pending(db, "legacy"))
-            self.assertEqual(service.test_tutorial_battle(db, battle)["chara_id"], 123)
-            with closing(sqlite3.connect(db)) as connection:
-                self.assertEqual(connection.execute(
-                    "SELECT count(*) FROM original_test_story_played WHERE user_id = ?",
-                    ("1",)
-                ).fetchone()[0], 4)
+            self.assertEqual(database.tutorial_bp(db, "1"), 0)
+            self.assertEqual(service.boss_result(db, boss_result), result)
+            self.assertTrue(database.consume_tutorial_bp(db, "1"))
+            self.assertEqual(database.tutorial_bp(db, "1"), 0)
+            self.assertEqual(service.saved_items(db, claim), {"user_items": [item]})
+            self.assertTrue(database.tutorial_pending(db, "1"))
+            self.assertFalse(database.tutorial_pending(db, "boss-failure"))
+            self.assertTrue(database.is_tutorial_complete(db, "boss-failure"))
+            self.assertTrue(database.mark_tutorial_complete(db, "boss-failure"))
+            self.assertEqual(service.tutorial_battle(db, battle)["chara_id"], 123)
+            self.assertEqual(len(database.played_story_events(db, "1")), 4)
 
 
 if __name__ == "__main__":

@@ -18,14 +18,14 @@ from config import game_origins
 
 
 class ServerHandler(ResourceHandler):
-    def local_access(self, allow_adb_reverse=False):
+    def loopback_access(self, allow_adb_reverse=False):
         hosts = self.headers.get_all("Host", [])
         if (allow_adb_reverse and self.server.server_address[0] == "127.0.0.1"
                 and self.client_address[0] == "127.0.0.1"
                 and not self.headers.get_all("Origin") and len(hosts) == 1
                 and hosts[0].lower() in ("localhost:53164", "127.0.0.1:53164")):
             return None
-        return super().local_access(allow_adb_reverse)
+        return super().loopback_access(allow_adb_reverse)
 
 
 def main():
@@ -74,8 +74,8 @@ def main():
     db = runtime / f"resource-candidate-{port}.sqlite"
     seed_path = runtime / "game-seed.json"
     seed = game_state.load_seed(seed_path) if seed_path.is_file() else None
-    original_test_address = app.original_test_address
-    app.original_test_address = lambda address: address == ("127.0.0.1", port)
+    signed_protocol_address = app.signed_protocol_address
+    app.signed_protocol_address = lambda address: address == ("127.0.0.1", port)
     logging.basicConfig(
         filename=runtime / f"resource-candidate-{port}.log",
         encoding="utf-8", level=logging.INFO, format="%(levelname)s: %(message)s",
@@ -83,11 +83,11 @@ def main():
     server = app.AccountServer(
         ("127.0.0.1", port), str(db), game_origins(os.environ), seed,
         service.load_config(service_config),
-        original_test_enabled=True,
+        signed_protocol_enabled=True,
         character_catalog=service.load_character_catalog(os.environ.get("PAZUANI_CHARACTER_CATALOG")),
-        character_test_defaults=True,
+        character_placeholder_defaults=True,
         story_gift_catalog=story_gifts.load_catalog(os.environ.get("PAZUANI_STORY_GIFTS")),
-        restaurant_test_defaults=True, character_inventory_test=True,
+        restaurant_sample_rules=True, character_inventory_enabled=True,
         recovery_rules=recovery.load_rules(os.environ),
     )
     server.resource_catalog = catalog
@@ -95,13 +95,13 @@ def main():
     if not all(present_resources):
         logging.info("No resource catalog configured; asset routes are unavailable.")
     if not cipher_key.exists():
-        logging.info("Original protocol keys are not configured; legacy signed routes return 503.")
+        logging.info("Original protocol keys are not configured; signed protocol routes return 503.")
     logging.info("Server listening on 127.0.0.1:%d", port)
     try:
         server.serve_forever()
     finally:
         server.server_close()
-        app.original_test_address = original_test_address
+        app.signed_protocol_address = signed_protocol_address
 
 
 if __name__ == "__main__":

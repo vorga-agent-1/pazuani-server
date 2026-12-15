@@ -5,7 +5,6 @@ import sqlite3
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,21 +13,18 @@ from urllib.parse import urlencode
 
 import app
 import character_inventory as inventory
+import database
 import gacha
 import service
 import wire_protocol
+from . import fixtures
 
 
 class GachaTests(unittest.TestCase):
     def setUp(self):
         self.db = str(Path.cwd() / (".gacha-test-" + uuid.uuid4().hex + ".sqlite"))
         self.addCleanup(self.cleanup_database)
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TABLE original_test_saves (user_id TEXT PRIMARY KEY, character_id INTEGER NOT NULL)"
-            )
-            connection.executemany("INSERT INTO original_test_saves VALUES (?, ?)",
-                                   [("a", 7), ("b", 7), ("empty", 8)])
+        fixtures.create_saves(self.db, [("a", 7), ("b", 7), ("empty", 8)])
         inventory.initialize(self.db)
         gacha.initialize(self.db)
         self.starter = {
@@ -38,7 +34,7 @@ class GachaTests(unittest.TestCase):
             "awake_param": {"level": 9}, "grace": [3], "skill": [4],
             "favorite": True, "equipment": [5], "unknown_instance_state": 6,
         }
-        inventory.bootstrap_test_character(self.db, "a", self.starter)
+        inventory.initialize_starter_inventory(self.db, "a", self.starter)
         inventory.grant(self.db, "b", self.starter)
 
     def cleanup_database(self):
@@ -85,25 +81,22 @@ class GachaTests(unittest.TestCase):
         self.assertEqual(inventory.count(self.db, "a"), {"num": 11})
 
     def test_unidentified_draws_are_recorded_but_not_deduplicated(self):
-        first = gacha.draw(self.db, "a", 1)
-        second = gacha.draw(self.db, "a", 1)
+        record = database.GachaTransaction.record_draw
+        with patch.object(database.GachaTransaction, "record_draw", autospec=True, side_effect=record) as recorded:
+            first = gacha.draw(self.db, "a", 1)
+            second = gacha.draw(self.db, "a", 1)
         self.assertNotEqual(first, second)
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertEqual(connection.execute(
-                "SELECT COUNT(*) FROM local_gacha_draws WHERE user_id = 'a' AND request_id IS NULL"
-            ).fetchone()[0], 2)
+        self.assertEqual([call.args[2] for call in recorded.call_args_list], [None, None])
 
     def test_signed_handler_retries_without_opening_a_listener(self):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute("CREATE TABLE original_test_pending_tutorial (user_id TEXT PRIMARY KEY)")
-            connection.execute("CREATE TABLE original_test_completed_tutorial (user_id TEXT PRIMARY KEY)")
-            connection.execute("INSERT INTO original_test_completed_tutorial VALUES ('a')")
+        database.initialize_saves(self.db)
+        database.mark_tutorial_complete(self.db, "a")
         config = (b"cipher", b"signature", 63000)
         handler = SimpleNamespace(
             server=SimpleNamespace(db=self.db, original_config=config,
-                                   character_inventory_test=True, character_test_defaults=True),
-            path=service.FRIEND_GACHA_PATH, original_test_available=lambda: True,
-            prepare_test_inventory=lambda *_: True, respond=Mock(), original_response=Mock())
+                                   character_inventory_enabled=True, character_placeholder_defaults=True),
+            path=service.FRIEND_GACHA_PATH, signed_protocol_available=lambda: True,
+            prepare_starter_inventory=lambda *_: True, respond=Mock(), original_response=Mock())
         payload = {"user_id": "a", "session_id": "local", "device_id": "device",
                    "gacha_id": 1, "use_item": 0, "num": 1, "app_time": -1,
                    "local_request_id": "draw-1"}
@@ -116,7 +109,7 @@ class GachaTests(unittest.TestCase):
             handler.headers = Message()
             handler.headers["Content-Type"] = "application/x-www-form-urlencoded"
             handler.headers["Content-Length"] = str(len(body))
-            app.AccountHandler.original_test_post(handler)
+            app.AccountHandler.signed_protocol_post(handler)
 
         with self.assertLogs(level="WARNING"):
             request(payload)
@@ -177,39 +170,36 @@ class GachaTests(unittest.TestCase):
         self.assertEqual(inventory.stock(self.db, "b"), before)
 
     def test_insert_failure_rolls_back_whole_batch(self):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TRIGGER fail_draw BEFORE INSERT ON local_character_instances "
-                "WHEN NEW.serial_no = 5 BEGIN SELECT RAISE(ABORT, 'rejected'); END"
-            )
         before = inventory.stock(self.db, "a")
         formation = inventory.equip_data(self.db, "a")
-        with self.assertRaises(sqlite3.IntegrityError):
-            gacha.draw(self.db, "a", 10)
+        add_character = database.GachaTransaction.add_character
+
+        def fail_fifth(transaction, user_id, character_id, serial_no, data):
+            if serial_no == 5:
+                raise sqlite3.IntegrityError("rejected")
+            return add_character(transaction, user_id, character_id, serial_no, data)
+
+        with patch.object(database.GachaTransaction, "add_character", fail_fifth):
+            with self.assertRaises(sqlite3.IntegrityError):
+                gacha.draw(self.db, "a", 10)
         self.assertEqual(inventory.stock(self.db, "a"), before)
         self.assertEqual(inventory.equip_data(self.db, "a"), formation)
         self.assertEqual(inventory.stock(self.db, "b")["stock_array"], [self.starter])
 
     def test_request_record_failure_rolls_back_inventory(self):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TRIGGER fail_draw_record BEFORE INSERT ON local_gacha_draws "
-                "BEGIN SELECT RAISE(ABORT, 'rejected'); END"
-            )
-        with self.assertRaises(sqlite3.IntegrityError):
-            gacha.draw(self.db, "a", 10, "request-1")
+        with patch.object(database.GachaTransaction, "record_draw",
+                          side_effect=sqlite3.IntegrityError("rejected")):
+            with self.assertRaises(sqlite3.IntegrityError):
+                gacha.draw(self.db, "a", 10, "request-1")
         self.assertEqual(inventory.count(self.db, "a"), {"num": 1})
 
     def test_invalid_starter_data_does_not_create_results(self):
         invalid = copy.deepcopy(self.starter)
         invalid["serial_no"] = 1
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "UPDATE local_character_instances SET data = ? WHERE user_id = 'a'",
-                (json.dumps(invalid),)
-            )
-        with self.assertRaises(ValueError):
-            gacha.draw(self.db, "a", 10)
+        with patch.object(database.GachaTransaction, "first_owned_character",
+                          return_value=(0, json.dumps(invalid))):
+            with self.assertRaises(ValueError):
+                gacha.draw(self.db, "a", 10)
         self.assertEqual(inventory.count(self.db, "a"), {"num": 1})
 
 

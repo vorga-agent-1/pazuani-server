@@ -25,7 +25,7 @@ class MainServerTests(unittest.TestCase):
             (runtime / "resource-root.txt").write_text(str(runtime), encoding="utf-8")
             settings = {"PAZUANI_SERVER_RUNTIME": str(runtime), "PAZUANI_SERVER_PORT": "0"}
             with (mock.patch.dict(os.environ, settings, clear=True),
-                  mock.patch.object(app, "original_test_address"),
+                  mock.patch.object(app, "signed_protocol_address"),
                   mock.patch.object(app.AccountServer, "serve_forever") as serve,
                   mock.patch.object(server_main.logging, "basicConfig")):
                 server_main.main()
@@ -37,7 +37,7 @@ class MainServerTests(unittest.TestCase):
             server = mock.Mock()
             settings = {"PAZUANI_SERVER_RUNTIME": str(runtime), "PAZUANI_SERVER_PORT": "53184"}
             with (mock.patch.dict(os.environ, settings, clear=True),
-                  mock.patch.object(app, "original_test_address"),
+                  mock.patch.object(app, "signed_protocol_address"),
                   mock.patch.object(app, "AccountServer", return_value=server) as create,
                   mock.patch.object(server_main, "ResourceCatalog") as catalog,
                   mock.patch.object(server_main.logging, "basicConfig"),
@@ -47,7 +47,7 @@ class MainServerTests(unittest.TestCase):
                   mock.patch.object(server_main.recovery, "load_rules", return_value=None)):
                 server_main.main()
             self.assertEqual(create.call_args.args[0], ("127.0.0.1", 53184))
-            self.assertTrue(create.call_args.kwargs["original_test_enabled"])
+            self.assertTrue(create.call_args.kwargs["signed_protocol_enabled"])
             self.assertEqual(server.resource_catalog, catalog.return_value)
             self.assertIs(server.RequestHandlerClass, server_main.ServerHandler)
             server.serve_forever.assert_called_once()
@@ -63,15 +63,11 @@ class MainServerTests(unittest.TestCase):
                 server_main.main()
             db = runtime / "resource-candidate-53184.sqlite"
             self.assertTrue(db.is_file())
-            import sqlite3
-            connection = sqlite3.connect(db)
-            try:
-                tables = {row[0] for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'")}
-            finally:
-                connection.close()
-            self.assertIn("accounts", tables)
-            self.assertIn("game_profiles", tables)
+            import accounts
+            import game_state
+            account = accounts.register(db, "test-account", "password")
+            seed = {"characters": ["one"], "initial_team": ["one"], "stages": ["first"]}
+            self.assertEqual(game_state.execute(db, account["account_id"], seed, "home")["team"], ["one"])
             self.assertFalse((runtime / "original-cipher.key").exists())
             self.assertFalse((runtime / "original-signature.key").exists())
 
@@ -121,9 +117,9 @@ class MainServerTests(unittest.TestCase):
         handler.client_address = ("127.0.0.1", 1234)
         handler.headers = Message()
         handler.headers["Host"] = "localhost:53164"
-        self.assertIsNone(handler.local_access(allow_adb_reverse=True))
+        self.assertIsNone(handler.loopback_access(allow_adb_reverse=True))
         handler.headers["Origin"] = "https://example.invalid"
-        self.assertEqual(handler.local_access(allow_adb_reverse=True), 403)
+        self.assertEqual(handler.loopback_access(allow_adb_reverse=True), 403)
 
 
 if __name__ == "__main__":

@@ -10,8 +10,8 @@ class NewsRouteTests(unittest.TestCase):
     def handler(self, path, enabled=True, access=None):
         return SimpleNamespace(
             path=path,
-            server=SimpleNamespace(original_test_enabled=enabled),
-            local_access=mock.Mock(return_value=access),
+            server=SimpleNamespace(signed_protocol_enabled=enabled),
+            loopback_access=mock.Mock(return_value=access),
             send_response=mock.Mock(),
             send_header=mock.Mock(),
             end_headers=mock.Mock(),

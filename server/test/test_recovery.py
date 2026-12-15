@@ -2,12 +2,12 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-import sqlite3
+from contextlib import contextmanager
+from threading import Event
 from unittest import mock
 
 import recovery
-import save_storage
+import database
 
 
 class RecoveryTests(unittest.TestCase):
@@ -15,21 +15,22 @@ class RecoveryTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.db = os.path.join(self.directory.name, "game.sqlite")
-        save_storage.initialize(self.db)
+        database.initialize_saves(self.db)
         recovery.initialize(self.db)
         self.rules = recovery.Rules(3, 10, 2, 20)
-        save_storage.create_save(self.db, "a", 123)
-        save_storage.mark_tutorial_complete(self.db, "a")
+        database.create_save(self.db, "a", 123)
+        database.mark_tutorial_complete(self.db, "a")
 
     def test_existing_tutorial_bp_is_migrated_without_inventing_elapsed_time(self):
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute("INSERT INTO original_test_tutorial_bp VALUES ('a', 0, 1)")
-        state = recovery.update(self.db, "a", self.rules, now=100)
+        database.create_save(self.db, "consumed", 123)
+        self.assertTrue(database.consume_tutorial_bp(self.db, "consumed"))
+        database.mark_tutorial_complete(self.db, "consumed")
+        state = recovery.update(self.db, "consumed", self.rules, now=100)
         self.assertEqual((state["stamina"], state["bp"], state["bp_next"], state["bp_full"]),
                          (3, 0, 20, 40))
-        self.assertEqual(recovery.update(self.db, "a", self.rules, now=119)["bp"], 0)
-        self.assertEqual(recovery.update(self.db, "a", self.rules, now=120)["bp"], 1)
-        self.assertEqual(recovery.update(self.db, "a", self.rules, now=140)["bp"], 2)
+        self.assertEqual(recovery.update(self.db, "consumed", self.rules, now=119)["bp"], 0)
+        self.assertEqual(recovery.update(self.db, "consumed", self.rules, now=120)["bp"], 1)
+        self.assertEqual(recovery.update(self.db, "consumed", self.rules, now=140)["bp"], 2)
 
     def test_consumption_recovers_on_intervals_and_caps_across_connections(self):
         state = recovery.update(self.db, "a", self.rules, resource="stamina", amount=2, now=100)
@@ -54,11 +55,12 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(recovery.update(self.db, "a", self.rules, now=110)["stamina"], 1)
 
     def test_tutorial_and_missing_saves_are_not_initialized(self):
-        save_storage.create_save(self.db, "pending", 123)
+        database.create_save(self.db, "pending", 123)
         self.assertIsNone(recovery.update(self.db, "pending", self.rules, now=100))
         self.assertIsNone(recovery.update(self.db, "missing", self.rules, now=100))
-        with closing(sqlite3.connect(self.db)) as connection:
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM local_recovery").fetchone()[0], 0)
+        with database.recovery_transaction(self.db) as transaction:
+            self.assertIsNone(transaction.read("pending"))
+            self.assertIsNone(transaction.read("missing"))
 
     def test_concurrent_consumption_is_atomic(self):
         def spend(_):
@@ -73,14 +75,24 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(recovery.update(self.db, "a", self.rules, now=100)["stamina"], 0)
 
     def test_clock_is_read_after_acquiring_the_write_lock(self):
-        def clock():
-            with closing(sqlite3.connect(self.db, timeout=0)) as connection:
-                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
-                    connection.execute("BEGIN IMMEDIATE")
-            return 100
+        acquiring = Event()
+        transaction = database.recovery_transaction
 
-        with mock.patch.object(recovery.time, "time", side_effect=clock):
-            self.assertEqual(recovery.update(self.db, "a", self.rules)["stamina"], 3)
+        @contextmanager
+        def observed_transaction(path):
+            acquiring.set()
+            with transaction(path) as locked:
+                yield locked
+
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              mock.patch.object(database, "recovery_transaction", side_effect=observed_transaction),
+              mock.patch.object(recovery.server_clock, "unix_seconds", return_value=100) as clock):
+            with transaction(self.db):
+                result = pool.submit(recovery.update, self.db, "a", self.rules)
+                self.assertTrue(acquiring.wait(5))
+                clock.assert_not_called()
+            self.assertEqual(result.result(timeout=5)["stamina"], 3)
+            clock.assert_called_once_with()
 
     def test_rules_require_all_values_and_client_range(self):
         self.assertIsNone(recovery.load_rules({}))

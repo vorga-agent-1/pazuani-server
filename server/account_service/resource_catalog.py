@@ -67,7 +67,7 @@ class ResourceHandler(app.AccountHandler):
             if parsed.query:
                 self.respond(400, {"error": "invalid request"})
                 return
-            if self.local_access(allow_adb_reverse=True):
+            if self.loopback_access(allow_adb_reverse=True):
                 self.respond(403, {"error": "local access required"})
                 return
             self.send_resource(self.server.resource_catalog.manifests[parsed.path], "text/plain; charset=utf-8")
@@ -75,7 +75,7 @@ class ResourceHandler(app.AccountHandler):
             if parsed.query:
                 self.respond(400, {"error": "invalid request"})
                 return
-            if self.local_access(allow_adb_reverse=True):
+            if self.loopback_access(allow_adb_reverse=True):
                 self.respond(403, {"error": "local access required"})
                 return
             self.send_resource(self.server.resource_catalog.files[parsed.path].read_bytes(), "application/octet-stream")

@@ -2,10 +2,10 @@
 
 import hashlib
 import json
-import time
 from pathlib import Path
 
 import database
+import server_clock
 
 
 MAX_INT = 2 ** 31 - 1
@@ -43,25 +43,12 @@ def load_catalog(path):
 
 
 def initialize(db):
-    with database.connect(db) as connection:
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS local_story_gift_claims ("
-            "user_id TEXT NOT NULL REFERENCES original_test_saves(user_id) ON DELETE CASCADE, "
-            "adv_part_id INTEGER NOT NULL, event_type INTEGER NOT NULL, gift_id INTEGER NOT NULL, "
-            "gift_hash TEXT NOT NULL, "
-            "PRIMARY KEY(user_id, adv_part_id, event_type, gift_id))"
-        )
-        connection.commit()
+    database.initialize_story_gifts(db)
 
 
-def _response(connection, user_id, gift, claimed):
-    row = connection.execute(
-        "SELECT evo_item_num FROM local_evolution_items WHERE user_id = ? AND evo_item_id = ?",
-        (user_id, gift["evolveitem_id"]),
-    ).fetchone()
-    balance = connection.execute(
-        "SELECT money FROM local_wallets WHERE user_id = ?", (user_id,)
-    ).fetchone()
+def _response(transaction, user_id, gift, claimed):
+    row = transaction.evolution_item_details(user_id, gift["evolveitem_id"])
+    balance = transaction.wallet_balance(user_id)
     return {
         "id": gift["id"], "title": gift["title"], "msg": gift["msg"],
         "money": 0, "moneyNow": balance[0] if balance else 0,
@@ -81,51 +68,33 @@ def _gift_hash(gift):
 
 
 def list_gifts(db, user_id, adv_part_id, event_type, catalog):
-    with database.connect(db) as connection:
-        connection.execute("BEGIN")
-        if connection.execute(
-            "SELECT 1 FROM original_test_saves WHERE user_id = ?", (user_id,)
-        ).fetchone() is None:
+    with database.inventory_transaction(db, snapshot=True) as transaction:
+        if not transaction.save_exists(user_id):
             return None
-        rows = connection.execute(
-            "SELECT gift_id, gift_hash FROM local_story_gift_claims "
-            "WHERE user_id = ? AND adv_part_id = ? AND event_type = ?",
-            (user_id, adv_part_id, event_type),
-        ).fetchall()
+        rows = transaction.story_gift_claims(user_id, adv_part_id, event_type)
         claimed = dict(rows)
         if any(key[:2] == (adv_part_id, event_type) and key[2] in claimed
                and claimed[key[2]] != _gift_hash(gift) for key, gift in catalog.items()):
             raise ItemConflict("changed claimed story gift")
         return {"advPartPresentList": [
-            _response(connection, user_id, gift, key[2] in claimed)
+            _response(transaction, user_id, gift, key[2] in claimed)
             for key, gift in sorted(catalog.items()) if key[:2] == (adv_part_id, event_type)
         ]}
 
 
 def claim(db, user_id, adv_part_id, event_type, gift_id, catalog):
     gift = catalog.get((adv_part_id, event_type, gift_id))
-    with database.connect(db) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if connection.execute(
-            "SELECT 1 FROM original_test_saves WHERE user_id = ?", (user_id,)
-        ).fetchone() is None:
+    with database.inventory_transaction(db, write=True) as transaction:
+        if not transaction.save_exists(user_id):
             return None
         if gift is None:
             raise LookupError("story gift unavailable")
         key = (user_id, adv_part_id, event_type, gift_id)
-        claimed = connection.execute(
-            "SELECT gift_hash FROM local_story_gift_claims WHERE user_id = ? "
-            "AND adv_part_id = ? AND event_type = ? AND gift_id = ?", key
-        ).fetchone()
+        claimed = transaction.story_gift_claim(key)
         if claimed is not None and claimed[0] != _gift_hash(gift):
             raise ItemConflict("changed claimed story gift")
         if claimed is None:
-            item = connection.execute(
-                "SELECT evo_item_num, ctgry_id, icon_id, price, anitama, "
-                "evolveitem_name, evolveitem_message FROM local_evolution_items "
-                "WHERE user_id = ? AND evo_item_id = ?",
-                (user_id, gift["evolveitem_id"]),
-            ).fetchone()
+            item = transaction.evolution_item_details(user_id, gift["evolveitem_id"])
             properties = (gift["ctgry_id"], gift["evolveitem_icon"], gift["price"],
                           gift["anitama"], gift["evolveitem_name"], gift["evolveitem_message"])
             if item is not None and tuple(item[1:]) != properties:
@@ -134,19 +103,10 @@ def claim(db, user_id, adv_part_id, event_type, gift_id, catalog):
             if count > MAX_INT:
                 raise OverflowError("evolution item limit exceeded")
             if item:
-                connection.execute(
-                    "UPDATE local_evolution_items SET evo_item_num = ?, got_flag = 1 "
-                    "WHERE user_id = ? AND evo_item_id = ?",
-                    (count, user_id, gift["evolveitem_id"]),
-                )
+                transaction.set_gift_item_count(user_id, gift["evolveitem_id"], count)
             else:
-                connection.execute(
-                    "INSERT INTO local_evolution_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
-                    (user_id, gift["evolveitem_id"], count, int(time.time()), *properties),
-                )
-            connection.execute(
-                "INSERT INTO local_story_gift_claims VALUES (?, ?, ?, ?, ?)", (*key, _gift_hash(gift))
-            )
-        result = {"advPartPresent": _response(connection, user_id, gift, True)}
-        connection.commit()
+                transaction.add_gift_item(user_id, gift["evolveitem_id"], count, server_clock.unix_seconds(), properties)
+            transaction.record_story_gift_claim(key, _gift_hash(gift))
+        result = {"advPartPresent": _response(transaction, user_id, gift, True)}
+        transaction.commit()
         return result

@@ -11,7 +11,6 @@ import socket
 import sqlite3
 import sys
 import threading
-from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -31,8 +30,9 @@ import mail
 import news
 import preferences
 import recovery
+import server_clock
 import restaurant
-import save_storage
+import database
 import service
 import story_gifts
 import tutorial_fixture
@@ -45,7 +45,7 @@ USERNAME = re.compile(r"[A-Za-z0-9_]{3,32}\Z", re.ASCII)
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z", re.ASCII)
 
 
-def original_test_address(address):
+def signed_protocol_address(address):
     return address in (("127.0.0.1", 53164), ("127.0.0.1", 53165))
 
 
@@ -53,40 +53,40 @@ class AccountServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, db, origins=(), seed=None, original_config=None,
-                 device_identity_enabled=False, original_test_enabled=False,
-                 character_catalog=None, character_test_defaults=False, story_gift_catalog=None,
-                 restaurant_test_defaults=False, character_inventory_test=False,
+                 device_identity_enabled=False, signed_protocol_enabled=False,
+                 character_catalog=None, character_placeholder_defaults=False, story_gift_catalog=None,
+                 restaurant_sample_rules=False, character_inventory_enabled=False,
                  recovery_rules=None):
         self.db = db
         self.origins = tuple(origins)
         self.seed = seed
         self.original_config = original_config
         self.device_identity_enabled = device_identity_enabled
-        self.original_test_enabled = original_test_enabled
+        self.signed_protocol_enabled = signed_protocol_enabled
         self.character_catalog = character_catalog
-        self.character_test_defaults = character_test_defaults
-        self.restaurant_test_defaults = restaurant_test_defaults
-        self.character_inventory_test = character_inventory_test
+        self.character_placeholder_defaults = character_placeholder_defaults
+        self.restaurant_sample_rules = restaurant_sample_rules
+        self.character_inventory_enabled = character_inventory_enabled
         self.recovery_rules = recovery_rules
         self.story_gift_catalog = story_gift_catalog if story_gift_catalog is not None else {}
         self.diagnostic_stream = None
-        self.collection_full_test_user = None
+        self.collection_override_user = None
         if device_identity_enabled and not ipaddress.ip_address(address[0]).is_loopback:
             raise ValueError("device identity requires a loopback listener")
-        if original_test_enabled and not original_test_address(address):
-            raise ValueError("original test mode requires 127.0.0.1:53164 or 127.0.0.1:53165")
-        if character_test_defaults and not original_test_enabled:
+        if signed_protocol_enabled and not signed_protocol_address(address):
+            raise ValueError("signed protocol mode requires 127.0.0.1:53164 or 127.0.0.1:53165")
+        if character_placeholder_defaults and not signed_protocol_enabled:
             raise ValueError("character test defaults require restricted compatibility mode")
-        if restaurant_test_defaults and not original_test_enabled:
+        if restaurant_sample_rules and not signed_protocol_enabled:
             raise ValueError("restaurant test defaults require restricted compatibility mode")
-        if character_inventory_test and not original_test_enabled:
+        if character_inventory_enabled and not signed_protocol_enabled:
             raise ValueError("character inventory test requires restricted compatibility mode")
-        if recovery_rules is not None and (not original_test_enabled or not isinstance(recovery_rules, recovery.Rules)):
+        if recovery_rules is not None and (not signed_protocol_enabled or not isinstance(recovery_rules, recovery.Rules)):
             raise ValueError("recovery rules require restricted compatibility mode")
         collection_user_path = os.environ.get("PAZUANI_COLLECTION_FULL_TEST_USER_FILE")
         if collection_user_path:
             path = Path(collection_user_path)
-            if not original_test_enabled or not path.is_absolute():
+            if not signed_protocol_enabled or not path.is_absolute():
                 raise ValueError("full collection requires restricted compatibility mode and an absolute user file")
             path = path.resolve(strict=True)
             repository = Path(__file__).resolve().parents[2]
@@ -96,11 +96,11 @@ class AccountServer(ThreadingHTTPServer):
             user = path.read_text(encoding="utf-8").strip()
             if not user or len(user) > 256 or "\n" in user or "\r" in user:
                 raise ValueError("invalid full collection test user")
-            self.collection_full_test_user = user
+            self.collection_override_user = user
         diagnostic_path = os.environ.get("PAZUANI_LOCAL_DIAGNOSTIC_LOG")
         if diagnostic_path:
             path = Path(diagnostic_path)
-            if (not original_test_enabled or not ipaddress.ip_address(address[0]).is_loopback
+            if (not signed_protocol_enabled or not ipaddress.ip_address(address[0]).is_loopback
                     or not path.is_absolute()):
                 raise ValueError("diagnostic log requires restricted compatibility mode and an absolute path")
             path = path.resolve(strict=True)
@@ -112,8 +112,8 @@ class AccountServer(ThreadingHTTPServer):
         game_state.initialize_db(db)
         if device_identity_enabled:
             device_identity.initialize_db(db)
-        if original_test_enabled:
-            save_storage.initialize(db)
+        if signed_protocol_enabled:
+            database.initialize_saves(db)
             character_inventory.initialize(db)
             gacha.initialize(db)
             preferences.initialize(db)
@@ -189,7 +189,7 @@ class AccountHandler(BaseHTTPRequestHandler):
         else:
             path = "<redacted>"
         logging.info("HTTP time=%s method=%s path=%s status=%s handler=%s",
-                     datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                     server_clock.utc_iso_timestamp(),
                      method, json.dumps(path), code, handler)
         server = getattr(self, "server", None)
         diagnostic = getattr(server, "diagnostic_stream", None)
@@ -197,7 +197,7 @@ class AccountHandler(BaseHTTPRequestHandler):
             headers = getattr(self, "headers", None)
             body = getattr(self, "request_body", None)
             record = json.dumps({
-                "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "time": server_clock.utc_iso_timestamp(),
                 "method": getattr(self, "command", None),
                 "target": getattr(self, "path", None),
                 "status": code,
@@ -285,8 +285,8 @@ class AccountHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.receive_body()
         if self.path in service.IMPLEMENTED_POST_PATHS:
-            self.request_handler = "original_test"
-            self.original_test_post()
+            self.request_handler = "signed_protocol"
+            self.signed_protocol_post()
             return
         if self.path in ("/local/identities", "/local/identities/verify",
                          "/local/sessions", "/local/sessions/verify",
@@ -328,7 +328,7 @@ class AccountHandler(BaseHTTPRequestHandler):
             logging.error("Account database error: %s", type(error).__name__)
             self.respond(500, {"error": "service unavailable"})
 
-    def local_access(self, allow_adb_reverse=False):
+    def loopback_access(self, allow_adb_reverse=False):
         hosts = self.headers.get_all("Host", [])
         if (not ipaddress.ip_address(self.client_address[0]).is_loopback
                 or self.headers.get_all("Origin") or len(hosts) != 1):
@@ -351,7 +351,7 @@ class AccountHandler(BaseHTTPRequestHandler):
         if not self.server.device_identity_enabled:
             self.respond(404, {"error": "not found"})
             return
-        access_error = self.local_access()
+        access_error = self.loopback_access()
         if access_error:
             self.respond(access_error, {"error": "local access required"})
             return
@@ -396,11 +396,11 @@ class AccountHandler(BaseHTTPRequestHandler):
             logging.error("Device identity database error: %s", type(error).__name__)
             self.respond(500, {"error": "service unavailable"})
 
-    def original_test_available(self):
-        if not self.server.original_test_enabled:
+    def signed_protocol_available(self):
+        if not self.server.signed_protocol_enabled:
             self.respond(404, {"error": "not found"})
             return False
-        access_error = self.local_access(allow_adb_reverse=True)
+        access_error = self.loopback_access(allow_adb_reverse=True)
         if access_error:
             self.respond(access_error, {"error": "local access required"})
             return False
@@ -409,11 +409,11 @@ class AccountHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def prepare_test_inventory(self, user_id, character_id):
+    def prepare_starter_inventory(self, user_id, character_id):
         try:
-            ready = service.bootstrap_test_inventory(
+            ready = service.prepare_starter_inventory(
                 self.server.db, user_id, character_id, self.server.character_catalog,
-                self.server.character_test_defaults)
+                self.server.character_placeholder_defaults)
         except character_inventory.InventoryConflict:
             self.respond(409, {"error": "character inventory conflict"})
             return False
@@ -429,9 +429,9 @@ class AccountHandler(BaseHTTPRequestHandler):
         logging.warning("Character inventory uses synthetic test data")
         return True
 
-    def original_test_post(self):
+    def signed_protocol_post(self):
         lengths = self.headers.get_all("Content-Length", [])
-        if not self.original_test_available():
+        if not self.signed_protocol_available():
             return
         try:
             content_types = self.headers.get_all("Content-Type", [])
@@ -466,12 +466,12 @@ class AccountHandler(BaseHTTPRequestHandler):
                 # 服务仅确认收到，原服务对更新状态的处理未知。
                 data = None
             elif self.path == service.TUTORIAL_BATTLE_PATH:
-                data = service.test_tutorial_battle(self.server.db, payload)
+                data = service.tutorial_battle(self.server.db, payload)
                 if data is None:
                     self.respond(409, {"error": "tutorial state unavailable"})
                     return
             elif self.path == service.BATTLE_COMPO_PATH:
-                character_id = service.test_tutorial_character(self.server.db, payload)
+                character_id = service.tutorial_character(self.server.db, payload)
                 if character_id is None:
                     self.respond(409, {"error": "tutorial state unavailable"})
                     return
@@ -482,8 +482,8 @@ class AccountHandler(BaseHTTPRequestHandler):
                     raise ValueError("invalid test request")
                 logging.warning("Battle composition uses synthetic local tutorial data")
                 data = tutorial_fixture.build_tutorial_composition(character_id)
-                if self.server.character_inventory_test:
-                    if not self.prepare_test_inventory(payload["user_id"], character_id):
+                if self.server.character_inventory_enabled:
+                    if not self.prepare_starter_inventory(payload["user_id"], character_id):
                         return
                     try:
                         equipment = character_inventory.equip_data(self.server.db, payload["user_id"])
@@ -502,25 +502,25 @@ class AccountHandler(BaseHTTPRequestHandler):
                         return
                     data["equip_array"] = selected + [{"char_id": -1} for _ in range(5 - len(selected))]
             elif self.path == service.USER_ITEM_PATH:
-                data = service.test_saved_items(self.server.db, payload)
+                data = service.saved_items(self.server.db, payload)
                 if data is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
             elif self.path in (service.CHARACTER_COUNT_PATH, service.CHARACTER_STOCK_PATH,
                                service.CHARACTER_PAGE_PATH,
                                service.CHARACTER_MYPAGE_STOCK_PATH):
-                user_id = service.test_user_id(payload)
-                character_id = save_storage.supported_character(self.server.db, user_id)
+                user_id = service.parse_user_id(payload)
+                character_id = database.supported_character(self.server.db, user_id)
                 if character_id is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
-                if not self.server.character_inventory_test:
+                if not self.server.character_inventory_enabled:
                     if self.path != service.CHARACTER_COUNT_PATH:
                         self.respond(503, {"error": "character inventory test not enabled"})
                         return
                     data = {"num": 1}
                 else:
-                    if not self.prepare_test_inventory(user_id, character_id):
+                    if not self.prepare_starter_inventory(user_id, character_id):
                         return
                     if self.path == service.CHARACTER_COUNT_PATH:
                         data = character_inventory.count(self.server.db, user_id)
@@ -539,21 +539,21 @@ class AccountHandler(BaseHTTPRequestHandler):
                             "ryo_lv_rate": 1.0,
                         })
             elif self.path in (service.CHARACTER_STATUS_PATH, service.CHARACTER_DESCRIPTION_PATH):
-                user_id = service.test_user_id(payload)
-                character_id = save_storage.supported_character(self.server.db, user_id)
+                user_id = service.parse_user_id(payload)
+                character_id = database.supported_character(self.server.db, user_id)
                 if character_id is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
-                if not self.server.character_inventory_test or not self.server.character_test_defaults:
+                if not self.server.character_inventory_enabled or not self.server.character_placeholder_defaults:
                     self.respond(503, {"error": "character detail simulation not enabled"})
                     return
-                if not self.prepare_test_inventory(user_id, character_id):
+                if not self.prepare_starter_inventory(user_id, character_id):
                     return
                 stock = character_inventory.stock(self.server.db, user_id)
                 if stock is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
-                if user_id == getattr(self.server, "collection_full_test_user", None):
+                if user_id == getattr(self.server, "collection_override_user", None):
                     resources = getattr(self.server, "resource_catalog", None)
                     paths = () if resources is None else resources.files
                     stock = character_collection.detail_stock(
@@ -568,15 +568,15 @@ class AccountHandler(BaseHTTPRequestHandler):
                     return
                 logging.warning("Character details use synthetic test data")
             elif self.path == service.CHARACTER_COLLECTION_PATH:
-                user_id = service.test_user_id(payload)
-                character_id = save_storage.supported_character(self.server.db, user_id)
+                user_id = service.parse_user_id(payload)
+                character_id = database.supported_character(self.server.db, user_id)
                 if character_id is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
-                if not self.server.character_inventory_test:
+                if not self.server.character_inventory_enabled:
                     self.respond(503, {"error": "character inventory test not enabled"})
                     return
-                if not self.prepare_test_inventory(user_id, character_id):
+                if not self.prepare_starter_inventory(user_id, character_id):
                     return
                 stock = character_inventory.stock(self.server.db, user_id)
                 if stock is None:
@@ -586,15 +586,15 @@ class AccountHandler(BaseHTTPRequestHandler):
                 paths = () if resources is None else resources.files
                 data = character_collection.from_stock(
                     stock, self.server.character_catalog, paths,
-                    show_all=user_id == getattr(self.server, "collection_full_test_user", None))
+                    show_all=user_id == getattr(self.server, "collection_override_user", None))
                 logging.warning("Character collection uses synthetic test rules")
             elif self.path in (service.GACHA_PARAM_PATH, service.FRIEND_GACHA_PATH):
-                user_id = service.test_user_id(payload)
-                character_id = save_storage.supported_character(self.server.db, user_id)
+                user_id = service.parse_user_id(payload)
+                character_id = database.supported_character(self.server.db, user_id)
                 if character_id is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
-                if not self.server.character_inventory_test or not self.server.character_test_defaults:
+                if not self.server.character_inventory_enabled or not self.server.character_placeholder_defaults:
                     self.respond(503, {"error": "local gacha test not enabled"})
                     return
                 if self.path == service.FRIEND_GACHA_PATH:
@@ -606,7 +606,7 @@ class AccountHandler(BaseHTTPRequestHandler):
                             or ("local_request_id" in payload
                                 and not isinstance(payload["local_request_id"], str))):
                         raise ValueError("invalid local gacha request")
-                if not self.prepare_test_inventory(user_id, character_id):
+                if not self.prepare_starter_inventory(user_id, character_id):
                     return
                 if self.path == service.GACHA_PARAM_PATH:
                     data = gacha.parameters()
@@ -625,15 +625,15 @@ class AccountHandler(BaseHTTPRequestHandler):
                             "contents_array": None}
                 logging.warning("Gacha uses synthetic test rules")
             elif self.path == service.EQUIP_SAVE_PATH:
-                user_id = service.test_user_id(payload)
-                character_id = save_storage.supported_character(self.server.db, user_id)
+                user_id = service.parse_user_id(payload)
+                character_id = database.supported_character(self.server.db, user_id)
                 if character_id is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
-                if not self.server.character_inventory_test:
+                if not self.server.character_inventory_enabled:
                     self.respond(503, {"error": "character inventory test not enabled"})
                     return
-                if not self.prepare_test_inventory(user_id, character_id):
+                if not self.prepare_starter_inventory(user_id, character_id):
                     return
                 selected, tables = character_formation_protocol.decode(payload)
                 try:
@@ -648,7 +648,7 @@ class AccountHandler(BaseHTTPRequestHandler):
                 data = None
             elif self.path == service.ITEM_PARAM_PATH:
                 try:
-                    data = service.test_item_parameters(self.server.db, payload)
+                    data = service.item_parameters(self.server.db, payload)
                 except LookupError:
                     self.respond(404, {"error": "item data unavailable"})
                     return
@@ -656,13 +656,13 @@ class AccountHandler(BaseHTTPRequestHandler):
                     self.respond(409, {"error": "save unavailable"})
                     return
             elif self.path == service.LOGIN_BONUS_PATH:
-                data = service.test_login_bonus(self.server.db, payload)
+                data = service.login_bonus(self.server.db, payload)
                 if data is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
             elif self.path == service.GIFT_PARAM_LIST_PATH:
-                user_id = service.test_user_id(payload)
-                if save_storage.supported_character(self.server.db, user_id) is None:
+                user_id = service.parse_user_id(payload)
+                if database.supported_character(self.server.db, user_id) is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
                 # 本地暂未配置礼物，不推测原版发放规则。
@@ -671,8 +671,8 @@ class AccountHandler(BaseHTTPRequestHandler):
                     "startPlayGiftList": [], "comebackGiftList": [], "preEntry": False,
                 }
             elif self.path == service.SUPPORT_NOTICE_PATH:
-                user_id = service.test_user_id(payload)
-                if save_storage.supported_character(self.server.db, user_id) is None:
+                user_id = service.parse_user_id(payload)
+                if database.supported_character(self.server.db, user_id) is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
                 # 本地暂未实现支援与友情点数。
@@ -680,8 +680,8 @@ class AccountHandler(BaseHTTPRequestHandler):
                         "nowPoint": 0, "gachaPoint": 0}
             elif self.path in (service.OPTION_GET_PATH, service.OPTION_SET_PATH,
                                service.REMOTE_GET_PATH, service.REMOTE_SET_PATH):
-                user_id = service.test_user_id(payload)
-                if not save_storage.save_exists(self.server.db, user_id):
+                user_id = service.parse_user_id(payload)
+                if not database.save_exists(self.server.db, user_id):
                     self.respond(409, {"error": "save unavailable"})
                     return
                 if self.path in (service.OPTION_GET_PATH, service.REMOTE_GET_PATH):
@@ -710,14 +710,14 @@ class AccountHandler(BaseHTTPRequestHandler):
                         preferences.set_remote(self.server.db, user_id, payload)
                     data = None
             elif self.path == service.ADV_STOCK_HOME_PATH:
-                user_id = service.test_user_id(payload)
-                if save_storage.supported_character(self.server.db, user_id) is None:
+                user_id = service.parse_user_id(payload)
+                if database.supported_character(self.server.db, user_id) is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
                 # 本地暂未配置主页待播放剧情；已播放记录不代表待播放库存。
                 data = {"advPartIdList": []}
             elif self.path in (service.RESTAURANT_HOME_PATH, service.RESTAURANT_EXIT_PATH):
-                user_id = service.test_user_id(payload)
+                user_id = service.parse_user_id(payload)
                 if self.path == service.RESTAURANT_HOME_PATH:
                     data = restaurant.home(self.server.db, user_id,
                                            payload.get("is_realtime_countdown_end"))
@@ -727,19 +727,19 @@ class AccountHandler(BaseHTTPRequestHandler):
                     self.respond(409, {"error": "save unavailable"})
                     return
             elif self.path in (service.RESTAURANT_DETAIL_PATH, service.RESTAURANT_GIVE_PATH):
-                user_id = service.test_user_id(payload)
-                if not self.server.restaurant_test_defaults:
+                user_id = service.parse_user_id(payload)
+                if not self.server.restaurant_sample_rules:
                     self.respond(503, {"error": "restaurant test rules not enabled"})
                     return
                 if self.path == service.RESTAURANT_DETAIL_PATH:
-                    character_id = save_storage.supported_character(self.server.db, user_id)
+                    character_id = database.supported_character(self.server.db, user_id)
                     if character_id is None:
                         self.respond(409, {"error": "save unavailable"})
                         return
                     try:
                         characters = service.character_list(
                             {"chara_id_list": json.dumps([character_id])},
-                            self.server.character_catalog, self.server.character_test_defaults)
+                            self.server.character_catalog, self.server.character_placeholder_defaults)
                     except LookupError:
                         self.respond(404, {"error": "character data unavailable"})
                         return
@@ -749,11 +749,11 @@ class AccountHandler(BaseHTTPRequestHandler):
                     catalog = {character_id: {"name": characters["nameList"][0],
                                               "model_id": characters["modelIdList"][0]}}
                     data = restaurant.details(self.server.db, user_id, catalog,
-                                              allow_test_defaults=True)
+                                              allow_sample_defaults=True)
                 else:
                     try:
                         data = restaurant.give(self.server.db, user_id, payload.get("osyokuji_type"),
-                                               allow_test_defaults=True)
+                                               allow_sample_defaults=True)
                     except restaurant.InsufficientMoney:
                         self.respond(409, {"error": "insufficient restaurant money"})
                         return
@@ -768,13 +768,13 @@ class AccountHandler(BaseHTTPRequestHandler):
                     return
                 logging.warning("Restaurant uses synthetic test rules")
             elif self.path == service.MAIL_NUM_PATH:
-                data = service.test_mail_count(self.server.db, payload)
+                data = service.mail_count(self.server.db, payload)
                 if data is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
             elif self.path in (service.MAIL_LIST_PATH, service.MAIL_OPEN_PATH,
                                service.MAIL_ALL_OPEN_PATH):
-                user_id = service.test_user_id(payload)
+                user_id = service.parse_user_id(payload)
                 try:
                     if self.path == service.MAIL_LIST_PATH:
                         data = mail.list_mail(self.server.db, user_id, payload.get("page"))
@@ -792,7 +792,7 @@ class AccountHandler(BaseHTTPRequestHandler):
                     self.respond(409, {"error": "save unavailable"})
                     return
             elif self.path in (service.MONEY_PATH, service.EVO_STOCK_PATH, service.EVO_SELL_PATH):
-                user_id = service.test_user_id(payload)
+                user_id = service.parse_user_id(payload)
                 if self.path == service.MONEY_PATH:
                     data = wallet.balance(self.server.db, user_id)
                 elif self.path == service.EVO_STOCK_PATH:
@@ -818,48 +818,48 @@ class AccountHandler(BaseHTTPRequestHandler):
                 data = None
             elif self.path in (service.TUTORIAL_PROGRESS_UPDATE_PATH,
                                service.TUTORIAL_TOPICS_UPDATE_PATH):
-                user_id = service.test_user_id(payload)
+                user_id = service.parse_user_id(payload)
                 if self.path == service.TUTORIAL_PROGRESS_UPDATE_PATH:
                     progress = payload.get("progress")
                     if type(progress) is not int or not 0 <= progress <= service.TUTORIAL_CLEAR:
                         raise ValueError("invalid test request")
                     # 本地进度只能前进，完成后不可回退。
-                    updated = save_storage.update_tutorial_progress(self.server.db, user_id, progress)
+                    updated = database.update_tutorial_progress(self.server.db, user_id, progress)
                 else:
                     topics = payload.get("saw_tutorial_topics")
                     if type(topics) is not int or not 0 <= topics < 2 ** 32:
                         raise ValueError("invalid test request")
                     # 本地已读提示位只增不减。
-                    updated = save_storage.update_tutorial_topics(self.server.db, user_id, topics)
+                    updated = database.update_tutorial_topics(self.server.db, user_id, topics)
                 if not updated:
                     self.respond(409, {"error": "tutorial state unavailable"})
                     return
                 data = None
             elif self.path == service.TUTORIAL_CLEAR_PATH:
-                user_id = service.test_user_id(payload)
-                if not save_storage.mark_tutorial_complete(self.server.db, user_id):
+                user_id = service.parse_user_id(payload)
+                if not database.mark_tutorial_complete(self.server.db, user_id):
                     self.respond(409, {"error": "tutorial state unavailable"})
                     return
                 data = None
             elif self.path == service.USE_BP_PATH:
-                if (service.test_tutorial_character(self.server.db, payload) is None
-                        or not save_storage.consume_tutorial_bp(
+                if (service.tutorial_character(self.server.db, payload) is None
+                        or not database.consume_tutorial_bp(
                             self.server.db, payload["user_id"])):
                     self.respond(409, {"error": "tutorial BP unavailable"})
                     return
                 data = {"m_bp_rec_all": 0}
             elif self.path == service.BIG_BOSS_RESULT_PATH:
-                data = service.test_boss_result(self.server.db, payload)
+                data = service.boss_result(self.server.db, payload)
                 if data is None:
                     self.respond(409, {"error": "tutorial result unavailable"})
                     return
             elif self.path == service.CHARACTER_LIST_PATH:
-                if service.test_supported_character(self.server.db, payload) is None:
+                if service.supported_character(self.server.db, payload) is None:
                     self.respond(409, {"error": "tutorial state unavailable"})
                     return
                 try:
                     data = service.character_list(payload, self.server.character_catalog,
-                                                  self.server.character_test_defaults)
+                                                  self.server.character_placeholder_defaults)
                 except LookupError:
                     self.respond(404, {"error": "character data unavailable"})
                     return
@@ -867,14 +867,14 @@ class AccountHandler(BaseHTTPRequestHandler):
                     self.respond(503, {"error": "character catalog not configured"})
                     return
             elif self.path == service.HOME_PARAM_PATH:
-                character_id = service.test_supported_character(self.server.db, payload)
+                character_id = service.supported_character(self.server.db, payload)
                 if character_id is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
                 if not isinstance(payload.get("vc"), str):
                     raise ValueError("invalid test request")
-                if self.server.character_inventory_test:
-                    if not self.prepare_test_inventory(payload["user_id"], character_id):
+                if self.server.character_inventory_enabled:
+                    if not self.prepare_starter_inventory(payload["user_id"], character_id):
                         return
                     try:
                         party = character_inventory.home_party(self.server.db, payload["user_id"])
@@ -888,7 +888,7 @@ class AccountHandler(BaseHTTPRequestHandler):
                     try:
                         characters = service.character_list(
                             {"chara_id_list": json.dumps([character_id])},
-                            self.server.character_catalog, self.server.character_test_defaults)
+                            self.server.character_catalog, self.server.character_placeholder_defaults)
                     except LookupError:
                         self.respond(404, {"error": "character data unavailable"})
                         return
@@ -897,9 +897,9 @@ class AccountHandler(BaseHTTPRequestHandler):
                         return
                     party = [{"iImageNo": characters["modelIdList"][0], "iAttribute": 0}]
                 logging.warning("Home menu uses synthetic test data")
-                data = tutorial_fixture.build_home_menu(party, restaurant.LOCAL_TEST_GAUGE_LIMITS)
+                data = tutorial_fixture.build_home_menu(party, restaurant.SAMPLE_GAUGE_LIMITS)
             elif self.path in (service.ADV_PRESENT_LIST_PATH, service.ADV_PRESENT_CLAIM_PATH):
-                if service.test_supported_character(self.server.db, payload) is None:
+                if service.supported_character(self.server.db, payload) is None:
                     self.respond(409, {"error": "save unavailable"})
                     return
                 if any(type(payload.get(key)) is not int
@@ -961,25 +961,25 @@ class AccountHandler(BaseHTTPRequestHandler):
             elif self.path in (service.MY_PAGE_PATH, service.MY_FRIENDS_PATH,
                                service.EQUIP_DATA_PATH, service.CHARA_BOOST_PATH,
                                service.CHARA_LEVEL_PATH, service.ADV_PART_PATH):
-                character_id = (service.test_tutorial_character(self.server.db, payload)
+                character_id = (service.tutorial_character(self.server.db, payload)
                                 if self.path == service.ADV_PART_PATH
-                                else service.test_supported_character(self.server.db, payload))
+                                else service.supported_character(self.server.db, payload))
                 if character_id is None:
                     self.respond(409, {"error": "tutorial state unavailable"})
                     return
                 if self.path == service.MY_PAGE_PATH:
-                    bp = save_storage.tutorial_bp(self.server.db, payload["user_id"])
+                    bp = database.tutorial_bp(self.server.db, payload["user_id"])
                     if bp is None:
                         self.respond(409, {"error": "tutorial state unavailable"})
                         return
-                    mail_count = save_storage.unopened_mail_count(
+                    mail_count = database.unopened_mail_count(
                         self.server.db, payload["user_id"])
                     if mail_count is None:
                         self.respond(409, {"error": "save unavailable"})
                         return
-                    completed = save_storage.is_tutorial_complete(self.server.db, payload["user_id"])
-                    tutorial_step = save_storage.tutorial_progress(self.server.db, payload["user_id"])
-                    topics = save_storage.tutorial_topics(self.server.db, payload["user_id"])
+                    completed = database.is_tutorial_complete(self.server.db, payload["user_id"])
+                    tutorial_step = database.tutorial_progress(self.server.db, payload["user_id"])
+                    topics = database.tutorial_topics(self.server.db, payload["user_id"])
                     data = tutorial_fixture.build_tutorial_home(
                         character_id, bp, mail_count, tutorial_step, not completed, topics)
                     if completed and self.server.recovery_rules is not None:
@@ -1010,8 +1010,8 @@ class AccountHandler(BaseHTTPRequestHandler):
                 elif self.path == service.MY_FRIENDS_PATH:
                     data = {"userName": "Local test", "friendList": []}
                 elif self.path == service.EQUIP_DATA_PATH:
-                    if self.server.character_inventory_test:
-                        if not self.prepare_test_inventory(payload["user_id"], character_id):
+                    if self.server.character_inventory_enabled:
+                        if not self.prepare_starter_inventory(payload["user_id"], character_id):
                             return
                         try:
                             data = character_inventory.equip_data(self.server.db, payload["user_id"])
@@ -1039,7 +1039,7 @@ class AccountHandler(BaseHTTPRequestHandler):
                         or not isinstance(payload.get("device_id"), str)
                         or not payload["device_id"]):
                     raise ValueError("invalid test request")
-                if not save_storage.tutorial_pending(self.server.db, user_id):
+                if not database.tutorial_pending(self.server.db, user_id):
                     self.respond(409, {"error": "tutorial state unavailable"})
                     return
                 data = None
@@ -1051,17 +1051,17 @@ class AccountHandler(BaseHTTPRequestHandler):
                            for name in ("session_id", "user_id", "device_id")):
                     raise ValueError("invalid test request")
                 if self.path == service.TUTORIAL_PROGRESS_PATH:
-                    progress = save_storage.tutorial_progress(self.server.db, payload["user_id"])
+                    progress = database.tutorial_progress(self.server.db, payload["user_id"])
                     data = {"progress": progress, "new_tutorial": False}
                 elif self.path == service.ACCOUNT_DELETE_CHECK_PATH:
                     data = {"isAccountDelete": False}
                 elif self.path == service.TITLE_PARAM_PATH:
                     if not isinstance(payload.get("vc"), str):
                         raise ValueError("invalid test request")
-                    save = service.test_save_request(
+                    save = service.save_request(
                         self.server.db, service.SAVE_CHECK_PATH, payload)
-                    pending = save_storage.tutorial_pending(self.server.db, payload["user_id"])
-                    completed = save_storage.is_tutorial_complete(self.server.db, payload["user_id"])
+                    pending = database.tutorial_pending(self.server.db, payload["user_id"])
+                    completed = database.is_tutorial_complete(self.server.db, payload["user_id"])
                     if save["result"] and not pending and not completed:
                         self.respond(503, {"error": "existing save state unsupported"})
                         return
@@ -1075,12 +1075,12 @@ class AccountHandler(BaseHTTPRequestHandler):
                 else:
                     data = None
             else:
-                data = service.test_save_request(self.server.db, self.path, payload)
+                data = service.save_request(self.server.db, self.path, payload)
             self.original_response(service.response(config, data))
         except (ValueError, UnicodeError):
             self.respond(400, {"error": "invalid request"})
         except sqlite3.Error as error:
-            logging.error("Original test save database error: %s", type(error).__name__)
+            logging.error("Signed protocol save database error: %s", type(error).__name__)
             self.respond(500, {"error": "service unavailable"})
 
     def session_request(self, revoke):
@@ -1106,10 +1106,10 @@ class AccountHandler(BaseHTTPRequestHandler):
         news_response = news.route("GET", self.path)
         if news_response is not None:
             self.request_handler = "news"
-            if not self.server.original_test_enabled:
+            if not self.server.signed_protocol_enabled:
                 self.respond(404, {"error": "not found"})
                 return
-            access_error = self.local_access(allow_adb_reverse=True)
+            access_error = self.loopback_access(allow_adb_reverse=True)
             if access_error:
                 self.respond(access_error, {"error": "local access required"})
                 return
@@ -1122,10 +1122,10 @@ class AccountHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         elif self.path == "/local/test-session":
             self.request_handler = "device_identity"
-            if not self.server.original_test_enabled:
+            if not self.server.signed_protocol_enabled:
                 self.respond(404, {"error": "not found"})
                 return
-            access_error = self.local_access()
+            access_error = self.loopback_access()
             if access_error:
                 self.respond(access_error, {"error": "local access required"})
                 return
@@ -1137,8 +1137,8 @@ class AccountHandler(BaseHTTPRequestHandler):
                 return
             self.original_response(service.version_response(self.server.original_config))
         elif self.path == service.TEMPORARY_CREDENTIAL_PATH:
-            self.request_handler = "original_test"
-            if self.original_test_available():
+            self.request_handler = "signed_protocol"
+            if self.signed_protocol_available():
                 self.original_response(service.response(
                     self.server.original_config,
                     {"session_id": service.TEST_SESSION["session_id"], "oauth_token": ""}

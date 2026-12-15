@@ -6,6 +6,7 @@ from contextlib import closing
 
 import character_formation_protocol as protocol
 import character_inventory as inventory
+from . import fixtures
 
 
 class FormationProtocolTests(unittest.TestCase):
@@ -13,11 +14,7 @@ class FormationProtocolTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.db = os.path.join(self.directory.name, "formations.sqlite")
-        with closing(sqlite3.connect(self.db)) as connection, connection:
-            connection.execute(
-                "CREATE TABLE original_test_saves (user_id TEXT PRIMARY KEY, character_id INTEGER NOT NULL)"
-            )
-            connection.executemany("INSERT INTO original_test_saves VALUES (?, 7)", [("a",), ("b",)])
+        fixtures.create_saves(self.db, [("a", 7), ("b", 7)])
         inventory.initialize(self.db)
         inventory.grant(self.db, "a", {
             "char_id": 7, "serial_no": 2, "lv": 1, "exp": 0, "param": {"em_id": 7},

@@ -1,13 +1,12 @@
 import copy
 import os
-import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
 
 import character_detail
 import character_detail_simulation
 import character_inventory
+from . import fixtures
 from .test_character_detail import fixture
 
 
@@ -72,13 +71,7 @@ class CharacterDetailSimulationTests(unittest.TestCase):
     def test_inventory_connection_is_user_scoped(self):
         with tempfile.TemporaryDirectory() as directory:
             db = os.path.join(directory, "stock.sqlite")
-            with closing(sqlite3.connect(db)) as connection, connection:
-                connection.execute(
-                    "CREATE TABLE original_test_saves "
-                    "(user_id TEXT PRIMARY KEY, character_id INTEGER NOT NULL)"
-                )
-                connection.executemany("INSERT INTO original_test_saves VALUES (?, 0)",
-                                       [("owner",), ("other",)])
+            fixtures.create_saves(db, [("owner", 0), ("other", 0)])
             character_inventory.initialize(db)
             character = stock()["stock_array"][0]
             character.update({"lv": 1, "exp": 0})
